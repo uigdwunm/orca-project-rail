@@ -1,0 +1,886 @@
+<!doctype html><meta charset="utf-8" />
+<style>
+  * {
+    box-sizing: border-box;
+  }
+  body {
+    margin: 0;
+    background: var(--orca-background, #fff);
+    color: var(--orca-foreground, #20232a);
+    font: 14px/1.45 var(--orca-font-sans, system-ui);
+    --ink: var(--orca-muted-foreground, #717783);
+    --line: var(--orca-border, #dedfe4);
+    --blue: light-dark(#3663c9, #8fb3ff);
+    --paper: var(--orca-card, #fff);
+  }
+  aside {
+    background: color-mix(
+      in srgb,
+      var(--orca-muted, #edf0f5) 86%,
+      var(--orca-background, #fff)
+    );
+    padding: 16px;
+    border-radius: var(--orca-radius, 14px);
+    min-width: 0;
+  }
+  header,
+  .head,
+  .entry,
+  button,
+  .signals {
+    display: flex;
+    align-items: center;
+  }
+  header {
+    font-size: 17px;
+    letter-spacing: 0.02em;
+    font-weight: 650;
+    justify-content: space-between;
+    margin: 0 2px 12px;
+  }
+  button {
+    color: inherit;
+    font: inherit;
+  }
+  button {
+    border: none;
+    min-width: 0;
+    gap: 8px;
+    padding: 0;
+    background: transparent;
+    cursor: pointer;
+    border-radius: 7px;
+    justify-content: center;
+  }
+  button:hover,
+  .entry:hover {
+    background: var(--orca-accent, #edf0f5);
+    color: var(--orca-accent-foreground, #202329);
+  }
+  button:focus-visible,
+  input:focus {
+    outline: 2px solid var(--orca-ring, #749aef);
+  }
+  svg {
+    width: 16px;
+    height: 16px;
+    stroke: currentColor;
+    stroke-width: 1.8;
+    fill: none;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex: none;
+  }
+  article {
+    background: var(--paper);
+    color: var(--orca-card-foreground, #20232a);
+    border: 1px solid color-mix(in srgb, currentColor 15%, transparent);
+    border-radius: 12px;
+    box-shadow: 0 2px 4px #00000006;
+    padding: 6px;
+    margin-bottom: 13px;
+  }
+  article:last-child {
+    margin-bottom: 0;
+  }
+  .head {
+    height: 36px;
+    gap: 3px;
+  }
+  .head .toggle {
+    flex: 1;
+    justify-content: flex-start;
+    height: 100%;
+    font-size: 15px;
+    font-weight: 650;
+    padding-left: 5px;
+  }
+  .grip {
+    width: 17px;
+    flex: none;
+    opacity: 0;
+    cursor: grab;
+    color: var(--ink);
+    touch-action: none;
+    height: 28px;
+  }
+  .grip svg {
+    stroke-width: 3;
+  }
+  .head:hover .grip,
+  .grip:focus-visible {
+    opacity: 1;
+  }
+  @media (hover: none) {
+    .grip {
+      opacity: 0.6;
+    }
+  }
+  .arrow {
+    color: var(--ink);
+    width: 13px;
+  }
+  .open > .arrow {
+    transform: rotate(90deg);
+  }
+  .workspace {
+    padding: 1px 0;
+  }
+  .workspace + .workspace {
+    margin-top: 5px;
+    border-top: 1px solid var(--line);
+    padding-top: 5px;
+  }
+  .workspace .head {
+    padding-left: 11px;
+    height: 32px;
+    color: var(--ink);
+  }
+  .workspace .toggle {
+    flex: none;
+    width: 21px;
+  }
+  .workspace .name {
+    flex: 1;
+    justify-content: flex-start;
+    height: 100%;
+    font-size: 13px;
+    font-weight: 550;
+    gap: 6px;
+    padding: 0 3px;
+  }
+  .name svg {
+    width: 14px;
+  }
+  .cut {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    text-align: left;
+  }
+  .entry {
+    border-radius: 7px;
+    margin: 2px 0;
+    position: relative;
+  }
+  .entry .chat {
+    height: 42px;
+    justify-content: flex-start;
+    padding: 0 12px 0 38px;
+    gap: 10px;
+    width: 100%;
+    font-size: 15px;
+    background: transparent;
+    color: inherit;
+  }
+  .entry.active {
+    background: color-mix(in srgb, #5185ee 15%, transparent);
+    color: inherit;
+    font-weight: 560;
+  }
+  .active:before {
+    content: "";
+    position: absolute;
+    left: 0;
+    width: 3px;
+    height: 21px;
+    border-radius: 3px;
+    background: var(--blue);
+  }
+  .entry:hover .chat,
+  .entry:focus-within .chat {
+    padding-right: 33px;
+  }
+  .close {
+    display: none;
+    position: absolute;
+    right: 3px;
+    width: 27px;
+    height: 27px;
+    color: var(--ink);
+  }
+  .entry:hover .close,
+  .entry:focus-within .close {
+    display: flex;
+  }
+  .close:hover {
+    background: color-mix(in srgb, currentColor 10%, transparent);
+  }
+  .signals {
+    gap: 5px;
+  }
+  .sig {
+    display: inline-flex;
+    flex: none;
+  }
+  .sig svg {
+    width: 15px;
+    height: 15px;
+    stroke-width: 2.3;
+  }
+  .run {
+    color: var(--blue);
+    animation: rotate 1.15s infinite linear;
+  }
+  .read {
+    color: var(--ink);
+    opacity: 0.72;
+  }
+  .wait {
+    color: #db942d;
+  }
+  .new {
+    color: #10b981;
+  }
+  @keyframes rotate {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .run {
+      animation: none;
+    }
+  }
+  .before,
+  .after {
+    position: relative;
+  }
+  .before:after,
+  .after:after {
+    position: absolute;
+    left: 0;
+    right: 0;
+    height: 3px;
+    border-radius: 3px;
+    background: var(--blue);
+    content: "";
+    z-index: 2;
+  }
+  .before:after {
+    top: -4px;
+  }
+  .after:after {
+    bottom: -4px;
+  }
+  body.sorting,
+  body.sorting * {
+    cursor: grabbing !important;
+    user-select: none;
+  }
+  .dragging {
+    background: color-mix(in srgb, var(--blue) 6%, transparent);
+    outline: 1.5px dashed color-mix(in srgb, var(--blue) 50%, transparent);
+    outline-offset: -2px;
+    border-radius: 10px;
+    box-shadow: none;
+  }
+  .dragging > * {
+    visibility: hidden;
+  }
+  .lift {
+    position: fixed;
+    z-index: 20;
+    pointer-events: none;
+    margin: 0;
+    box-shadow:
+      0 12px 28px #0003,
+      0 2px 6px #0001;
+    outline: 1.5px solid color-mix(in srgb, var(--blue) 60%, transparent);
+    background: var(--paper);
+    color: var(--orca-card-foreground, #20232a);
+    border-radius: 11px;
+    will-change: transform;
+    opacity: 0.97;
+  }
+  .lift.workspace {
+    border-top: 1px solid transparent;
+  }
+  .lift > .head .grip {
+    opacity: 1;
+    color: var(--blue);
+  }
+  body.sorting .before:after,
+  body.sorting .after:after {
+    z-index: 30;
+    pointer-events: none;
+    box-shadow: 0 0 0 1px var(--paper);
+  }
+  dialog {
+    width: min(320px, 90%);
+    background: var(--orca-popover, #fff);
+    color: var(--orca-popover-foreground, #171717);
+    border: 1px solid var(--line);
+    padding: 18px;
+    border-radius: var(--orca-radius, 12px);
+  }
+  dialog::backdrop {
+    background: #11182750;
+  }
+  form div {
+    display: flex;
+    justify-content: flex-end;
+    gap: 15px;
+  }
+  dialog strong {
+    font-size: 16px;
+  }
+  dialog p {
+    overflow-wrap: anywhere;
+    margin: 10px 0 16px;
+  }
+  #confirm button {
+    padding: 7px 12px;
+  }
+  #confirm .primary {
+    min-height: 34px;
+  }
+  aside {
+    padding: 9px;
+    min-height: 100vh;
+    border-radius: 0;
+  }
+  header {
+    position: sticky;
+    top: 0;
+    background: var(--orca-background, #fff);
+    padding: 8px 12px;
+    margin: -9px -9px 10px;
+    z-index: 3;
+    border-bottom: 1px solid var(--line);
+  }
+  .fail,
+  #error {
+    color: var(--orca-destructive, #df4848);
+  }
+  .idle {
+    color: var(--ink);
+  }
+  #error {
+    font-size: 12px;
+    overflow-wrap: anywhere;
+  }
+  .name.current {
+    color: var(--orca-foreground, #222);
+  }
+  #confirm .primary {
+    background: var(--orca-primary, #242424);
+    color: var(--orca-primary-foreground, #fff);
+  }
+  #tree:empty:after {
+    content: "暂无项目";
+    color: var(--ink);
+  }
+</style>
+<aside>
+  <header>项目</header>
+  <div id="error" role="alert"></div>
+  <div id="tree">正在读取…</div>
+</aside>
+<dialog id="confirm" aria-labelledby="question" aria-describedby="target">
+  <form method="dialog">
+    <strong id="question">关闭这条对话？</strong>
+    <p id="target"></p>
+    <div>
+      <button value="cancel" autofocus>取消</button
+      ><button class="primary" value="close">确认关闭</button>
+    </div>
+  </form>
+</dialog>
+<script>
+  const $ = (s) => document.querySelector(s),
+    tree = $("#tree");
+  const paths = {
+    fail: "M5 5l14 14M19 5 5 19",
+    idle: "M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0",
+    close: "M6 6l12 12M6 18 18 6",
+    grip: "M9 5h.1M15 5h.1M9 12h.1M15 12h.1M9 19h.1M15 19h.1",
+    arrow: "M9 5l7 7-7 7",
+    folder: "M3 6q0-2 2-2h5l3 3h6q2 0 2 2v9q0 2-2 2H5q-2 0-2-2Z",
+    branch: "M6 3v12m0 0a3 3 0 1 0 .01 0M18 9a3 3 0 1 0-.01 0M6 15q12 0 12-6",
+    run: "M21 12a9 9 0 1 1-9-9",
+    new: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M9 12l2 2 4-4",
+    read: "M20 6 9 17l-5-5",
+    wait: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M9 9a3 3 0 1 1 4 2.8q-1 .4-1 2M12 17h.1",
+  };
+  const icon = (k) =>
+    '<svg aria-hidden="true" class="' +
+    (["grip", "close"].includes(k) ? "glyph" : k) +
+    '" viewBox="0 0 24 24"><path d="' +
+    paths[k] +
+    '"/></svg>';
+  const label = {
+    idle: "空闲",
+    fail: "执行失败",
+    run: "工作中",
+    wait: "等待确认",
+    new: "已完成 · 未读",
+    read: "已完成 · 已读",
+  };
+  function status(state) {
+    const el = document.createElement("span");
+    el.className = "sig";
+    el.dataset.state = state;
+    el.title = label[state];
+    el.setAttribute("aria-label", label[state]);
+    el.innerHTML = icon(state);
+    return el;
+  }
+
+  let projects = [],
+    active,
+    drag,
+    layout = {},
+    previous = "",
+    serial = 0,
+    busy = false,
+    reading = false;
+  const ids = new Map();
+  function alertUser(msg) {
+    const error = $("#error");
+    if (error.textContent !== msg) error.textContent = msg;
+  }
+  const request = (name, input = {}) => orca.plugin.request(name, input);
+  function attach(list, parent) {
+    const order = layout[parent]?.order || [];
+    for (const x of list) {
+      x.token = JSON.stringify([parent, x.key]);
+      if (!ids.has(x.token)) ids.set(x.token, ++serial);
+      x.id = ids.get(x.token);
+      x.fold = layout[x.token]?.fold === true;
+      if (x.items) attach(x.items, x.token);
+      else if (x.active) active = x;
+    }
+    if (list[0]?.items) {
+      const ranks = new Map(order.map((k, i) => [k, i]));
+      list.sort(
+        (a, b) =>
+          (ranks.get(a.key) ?? Infinity) - (ranks.get(b.key) ?? Infinity),
+      );
+    }
+  }
+  let saves = Promise.resolve();
+  function save() {
+    const data = { root: { order: projects.map((p) => p.key) } };
+    for (const p of projects) {
+      data[p.token] = { fold: p.fold, order: p.items.map((w) => w.key) };
+      for (const w of p.items) data[w.token] = { fold: w.fold };
+    }
+    if (JSON.stringify(layout) === JSON.stringify(data)) return;
+    layout = data;
+    saves = saves
+      .then(() => orca.host.call("storage.set", { key: "layout", value: data }))
+      .catch((e) => alertUser("布局保存失败 " + e.message));
+  }
+  // Coalesce bursts without postponing the first event indefinitely.
+  let pending = false,
+    eventTimer;
+  let structureChanged = false;
+  const recentStates = new Map();
+  function onAgentStatus(event) {
+    if (document.hidden) return;
+    if (event?.paneKey) {
+      const signature = JSON.stringify([
+        event.state,
+        event.mainAgent?.stateStartedAt,
+        event.mainAgent?.outcome,
+        event.sessionId,
+      ]);
+      if (recentStates.get(event.paneKey) === signature) return;
+      recentStates.set(event.paneKey, signature);
+    }
+    scheduleRefresh();
+  }
+  function onStructureChange() {
+    structureChanged = true;
+    scheduleRefresh();
+  }
+  function scheduleRefresh() {
+    if (document.hidden || eventTimer !== undefined) return;
+    eventTimer = setTimeout(refresh, 120);
+  }
+  function flushPending() {
+    if (pending && !busy && !reading && !drag && !confirmBox.open)
+      scheduleRefresh();
+  }
+  async function refresh() {
+    clearTimeout(eventTimer);
+    eventTimer = undefined;
+    if (document.hidden) return;
+    if (busy || reading || drag || confirmBox.open) {
+      pending = true;
+      return;
+    }
+    pending = false;
+    reading = true;
+    try {
+      const structure = structureChanged;
+      structureChanged = false;
+      const data = await request("snapshot", { structure });
+      if (document.hidden) return;
+      if (busy || drag || confirmBox.open) {
+        pending = true;
+        return;
+      }
+      const version = JSON.stringify(data);
+      if (previous === version) return;
+      const known = new Set(
+        projects.flatMap((p) =>
+          p.items.flatMap((w) => w.items.map((t) => t.key)),
+        ),
+      );
+      projects = data.projects;
+      active = null;
+      attach(projects, "root");
+
+      if (previous)
+        for (const p of projects)
+          for (const w of p.items)
+            if (w.items.some((t) => !known.has(t.key))) {
+              p.fold = w.fold = false;
+            }
+      if (!data.warning.includes("截断")) save();
+      previous = version;
+      alertUser(data.warning);
+      render();
+    } catch (e) {
+      structureChanged = true;
+      previous = "";
+      alertUser("读取失败 " + e.message);
+    } finally {
+      reading = false;
+      flushPending();
+    }
+  }
+  function find(id) {
+    for (const p of projects) {
+      if (p.id === id) return [p];
+      for (const w of p.items) {
+        if (w.id === id) return [p, w];
+        for (const t of w.items) if (t.id === id) return [p, w, t];
+      }
+    }
+    return [];
+  }
+  function attribute(el, key, value) {
+    if (el.getAttribute(key) !== String(value)) el.setAttribute(key, value);
+  }
+
+  function title(button, text) {
+    attribute(button, "title", text);
+    attribute(button, "aria-label", text);
+    const cut = button.querySelector(".cut");
+    if (cut && cut.textContent !== text) cut.textContent = text;
+  }
+
+  function button(action, id, cls, glyph, name) {
+    const el = document.createElement("button");
+    el.className = cls;
+    el.dataset.act = action;
+    el.dataset.id = id;
+    el.innerHTML = glyph;
+    if (name) title(el, name);
+    return el;
+  }
+
+  // Keep each keyed element alive through sorting, including its focus and animations.
+  function reconcile(parent, items, keyOf, create, update, header = null) {
+    const old = new Map();
+    for (const el of parent.children)
+      if (el !== header) old.set(el.dataset.key, el);
+    const keys = new Set(items.map(keyOf));
+    for (const [key, el] of old) if (!keys.has(key)) el.remove();
+    let next = header ? header.nextElementSibling : parent.firstElementChild;
+    for (const item of items) {
+      const key = keyOf(item);
+      const el = old.get(key) || create(item);
+      if (!old.has(key)) el.dataset.key = key;
+      if (el !== next) {
+        if (el.parentNode === parent && parent.moveBefore)
+          parent.moveBefore(el, next);
+        else parent.insertBefore(el, next);
+      }
+      update?.(el, item);
+      next = el.nextElementSibling;
+    }
+  }
+
+  const keyOf = (item) => String(item.id);
+  const caption = '<span class="cut"></span>';
+  function createRow(t) {
+    const el = document.createElement("div");
+    el.className = "entry";
+    const chat = button("select", t.id, "chat", caption);
+    chat.prepend(status(t.state));
+    el.append(chat, button("close", t.id, "close", icon("close"), "关闭对话"));
+    return el;
+  }
+  function updateRow(el, t) {
+    const chat = el.firstElementChild;
+    const sig = chat.firstElementChild;
+    if (sig.dataset.state !== t.state) sig.replaceWith(status(t.state));
+    title(chat, t.name);
+    attribute(chat, "aria-pressed", active === t);
+    el.classList.toggle("active", active === t);
+  }
+
+  function createGroup(n, workspace) {
+    const el = document.createElement(workspace ? "div" : "article");
+    if (workspace) el.className = "workspace";
+    const head = document.createElement("div");
+    head.className = "head";
+    head.append(
+      button(
+        "fold",
+        n.id,
+        "toggle",
+        icon("arrow") + (workspace ? "" : icon("folder") + caption),
+      ),
+    );
+    if (workspace)
+      head.append(button("workspace", n.id, "name", icon("branch") + caption));
+    const signals = document.createElement("div");
+    signals.className = "signals";
+    head.append(
+      signals,
+      button(
+        "grip",
+        n.id,
+        "grip",
+        icon("grip"),
+        "按住拖动排序，或使用上下方向键",
+      ),
+    );
+    el.append(head);
+    return el;
+  }
+
+  function updateGroup(el, n) {
+    const workspace = el.classList.contains("workspace");
+    const head = el.firstElementChild;
+    const toggle = head.firstElementChild;
+    const action = (n.fold ? "展开" : "收起") + n.name;
+    attribute(toggle, "title", action);
+    attribute(toggle, "aria-label", action);
+    attribute(toggle, "aria-expanded", !n.fold);
+    toggle.classList.toggle("open", !n.fold);
+    if (workspace) {
+      const name = head.querySelector(".name");
+      title(name, n.name);
+      name.classList.toggle("current", !!n.active);
+    } else {
+      const cut = toggle.querySelector(".cut");
+      if (cut.textContent !== n.name) cut.textContent = n.name;
+    }
+    let states = [];
+    if (n.fold) {
+      const rows = workspace ? n.items : n.items.flatMap((w) => w.items);
+      states = ["wait", "fail", "run", "new"].filter((s) =>
+        rows.some((t) => t.state === s),
+      );
+    }
+    reconcile(head.querySelector(".signals"), states, (s) => s, status);
+    reconcile(
+      el,
+      n.fold ? [] : n.items,
+      keyOf,
+      workspace ? createRow : (w) => createGroup(w, true),
+      workspace ? updateRow : updateGroup,
+      head,
+    );
+  }
+
+  function render() {
+    if (tree.firstChild?.nodeType === Node.TEXT_NODE) tree.firstChild.remove();
+    reconcile(tree, projects, keyOf, (p) => createGroup(p, false), updateGroup);
+  }
+  const confirmBox = $("#confirm");
+  confirmBox.querySelector("form").onsubmit = (e) => {
+    e.preventDefault();
+    confirmBox.close(e.submitter?.value === "close" ? "close" : "cancel");
+  };
+  async function action(op, p, w, t) {
+    if (busy) return;
+    busy = true;
+    alertUser("");
+    try {
+      const r = await request("action", {
+        op,
+        project: p?.key ?? null,
+        workspace: w?.key ?? null,
+        tab: t?.key ?? null,
+        confirmed: op === "close",
+      });
+      if (!r.ok) throw Error(r.error);
+    } catch (e) {
+      alertUser(e.message);
+    } finally {
+      busy = false;
+      void refresh();
+    }
+  }
+  function confirmClose(p, w, t) {
+    $("#target").textContent =
+      "确认关闭「" +
+      w.name +
+      "」中的「" +
+      t.name +
+      "」？这会关闭原生标签页，不会删除历史记录。";
+    confirmBox.returnValue = "cancel";
+    confirmBox.onclose = () => {
+      if (confirmBox.returnValue === "close") void action("close", p, w, t);
+      else flushPending();
+    };
+    confirmBox.showModal();
+  }
+  tree.oncontextmenu = (e) => {
+    const row = e.target.closest(".entry");
+    if (row) {
+      e.preventDefault();
+      confirmClose(...find(+row.dataset.key));
+    }
+  };
+  document.addEventListener("click", (e) => {
+    const b = e.target.closest("[data-act]");
+    if (!b || busy) return;
+    const id = +b.dataset.id,
+      [p, w, t] = find(id);
+    switch (b.dataset.act) {
+      case "fold": {
+        const x = w || p;
+        x.fold = !x.fold;
+        render();
+        save();
+        break;
+      }
+      case "workspace":
+        return action("open", p, w);
+      case "select":
+        return action("select", p, w, t);
+      case "close":
+        return confirmClose(p, w, t);
+    }
+  });
+  function listFor(id) {
+    let [p, w] = find(id);
+    return w ? p.items : projects;
+  }
+  tree.onpointerdown = (e) => {
+    const h = e.target.closest("button.grip");
+    if (!h || e.button !== 0 || !e.isPrimary || drag) return;
+    e.preventDefault();
+    const id = +h.dataset.id,
+      el = h.closest("[data-key]"),
+      list = listFor(id);
+    if (list.length < 2) return;
+
+    drag = { id, el, list, x: e.clientX, y: e.clientY, pointer: e.pointerId };
+    tree.setPointerCapture(e.pointerId);
+  };
+  tree.onpointermove = (e) => {
+    if (!drag || drag.pointer !== e.pointerId) return;
+    if (drag.copy) {
+      const amount =
+        e.clientY < 45 ? -16 : e.clientY > innerHeight - 30 ? 16 : 0;
+      if (amount) window.scrollBy(0, amount);
+    }
+    const dx = e.clientX - drag.x,
+      dy = e.clientY - drag.y;
+    if (!drag.copy) {
+      if (Math.hypot(dx, dy) < 4) return;
+      const rect = drag.el.getBoundingClientRect(),
+        copy = drag.el.cloneNode(true);
+      copy.classList.add("lift");
+      copy.inert = true;
+      copy.setAttribute("aria-hidden", "true");
+      Object.assign(copy.style, {
+        left: rect.left + "px",
+        top: rect.top + "px",
+        width: rect.width + "px",
+        height: rect.height + "px",
+      });
+      document.body.append(copy);
+      drag.copy = copy;
+      drag.el.classList.add("dragging");
+      document.body.classList.add("sorting");
+      drag.rest = drag.list
+        .filter((n) => n.id !== drag.id)
+        .map((n) => tree.querySelector('[data-key="' + n.id + '"]'));
+    }
+    drag.copy.style.transform = "translate3d(" + dx + "px," + dy + "px,0)";
+    const rest = drag.rest;
+    let i = rest.findIndex((r) => {
+      const b = r.getBoundingClientRect();
+      return e.clientY < b.top + b.height / 2;
+    });
+    const to = i < 0 ? rest.length : i;
+    if (to === drag.to) return;
+    drag.to = to;
+    rest.forEach((r) => r.classList.remove("before", "after"));
+    if (to !== drag.list.findIndex((n) => n.id === drag.id))
+      (rest[i] || rest.at(-1)).classList.add(i < 0 ? "after" : "before");
+  };
+  function move(list, id, to) {
+    let i = list.findIndex((x) => x.id === id);
+    if (to >= 0 && to < list.length) list.splice(to, 0, list.splice(i, 1)[0]);
+    save();
+    render();
+  }
+  function finish(commit) {
+    if (!drag) return;
+    const { list, id, to, copy, pointer, el: dragElement, rest } = drag;
+    drag = null;
+    if (tree.hasPointerCapture(pointer)) tree.releasePointerCapture(pointer);
+    copy?.remove();
+    dragElement.classList.remove("dragging");
+    rest?.forEach((el) => el.classList.remove("before", "after"));
+    document.body.classList.remove("sorting");
+    if (commit && copy) move(list, id, to);
+    else render();
+    flushPending();
+  }
+  tree.onpointerup = (e) => {
+    if (e.pointerId === drag?.pointer) finish(true);
+  };
+  tree.onpointercancel = tree.onlostpointercapture = () => finish(false);
+  window.addEventListener("blur", () => finish(false));
+  document.onkeydown = (e) => {
+    if (e.key === "Escape") {
+      finish(false);
+    }
+    if (drag) return;
+    if (e.target.matches(".grip") && ["ArrowUp", "ArrowDown"].includes(e.key)) {
+      e.preventDefault();
+      let id = +e.target.dataset.id,
+        list = listFor(id);
+      move(
+        list,
+        id,
+        list.findIndex((n) => n.id === id) + (e.key === "ArrowUp" ? -1 : 1),
+      );
+      tree.querySelector('.grip[data-id="' + id + '"]').focus();
+    }
+  };
+
+  async function init() {
+    try {
+      layout =
+        (await orca.host.call("storage.get", { key: "layout" })).value || {};
+    } catch (e) {
+      alertUser("布局读取失败 " + e.message);
+      return;
+    }
+    orca.on("agent.status.changed", onAgentStatus);
+    orca.on("workspace.changed", scheduleRefresh);
+    orca.on("workspace.created", onStructureChange);
+    orca.on("workspace.removed", onStructureChange);
+    function sync() {
+      recentStates.clear();
+      return refresh();
+    }
+    document.addEventListener("visibilitychange", sync);
+    await sync();
+    setInterval(sync, 5000);
+  }
+  void init();
+</script>
