@@ -24,10 +24,12 @@ orca plugin install uigdwunm/orca-project-rail --json
 
 ```sh
 mkdir -p .orca/dev/panel
-cp orca-plugin.json worker.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
-cp panel/index.html .orca/dev/panel/
+cp orca-plugin.json worker.mjs layout.mjs layout-storage.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
+cp panel/index.html panel/layout-sync.js .orca/dev/panel/
 orca plugin dev load .orca/dev --json
 ```
+
+修改布局时，用独立插件 ID 和开发目录做实机验证，避免覆盖日常偏好。用 `node --test layout.test.mjs layout-storage.test.mjs` 验证模拟面板、Worker 与隔离存储的交互。
 
 ### 对话快捷键
 
@@ -53,6 +55,14 @@ orca plugin dev load .orca/dev --json
 - 有子智能体的对话默认收起。点击对话左侧箭头可查看各级子智能体的名称、关闭状态和各自用量。未关闭不代表仍在运行。父对话始终显示合计，刷新保留展开状态，重新加载面板后恢复收起。
 - 点击对话激活原生标签。悬停点 × 或右键选择「关闭对话」直接请求 Orca 关闭标签。保留 Orca 原生确认，取消时静默返回，不删除历史或强制关闭。
 - 新增项目、工作区和对话请使用 Orca 原生入口。
+
+### 布局保存与恢复
+
+共享同一个 Worker 的面板会同步手动排序和项目、工作区、Bots 的手动折叠。快捷键定位、新对话和恢复最近关闭的对话会临时展开所在分组。临时展开仅在当前面板生效，切换项目后仍保留，重载面板后清除。手动操作同一分组会取代临时展开。滚动位置、展开更多和子智能体展开各面板独立。
+
+布局读取缓慢或失败时，可按默认顺序浏览、使用快捷键和调整布局。读取恢复后，插件会在原布局上重新应用仍有效的操作。连续读写失败时，面板提示修改尚未保存，后台自动重试，恢复后提示随刷新清除。强制退出可能丢失尚未写入的修改。
+
+首次升级会把旧偏好 `layout` 迁移到 `layoutV2`，保留旧键。回退旧版只能读取升级前的偏好。再次升级时优先使用已有的新版布局。若新版数据整体损坏或版本过高，插件会保留原件并提示，优先使用可读取的旧偏好，本次修改不会保存。
 
 ## 最近关闭的对话
 

@@ -1,6 +1,7 @@
 function createLayoutSync(temporarilyOpen) {
   let current;
   const pending = new Map();
+  const retiredWorkers = new Set();
   function enqueue(operation) {
     const operationId = crypto.getRandomValues(new Uint32Array(4)).join("-");
     pending.set(operationId, operation);
@@ -10,7 +11,8 @@ function createLayoutSync(temporarilyOpen) {
     if (!update) return false;
     // Only serialized snapshots establish the Worker identity. Posts and replies may arrive late.
     if (update.workerId !== current?.workerId) {
-      if (!snapshot) return false;
+      if (!snapshot || retiredWorkers.has(update.workerId)) return false;
+      if (current) retiredWorkers.add(current.workerId);
       pending.clear();
       current = undefined;
     }
@@ -46,7 +48,7 @@ function createLayoutSync(temporarilyOpen) {
     let next = 0;
     for (const [i, x] of list.entries()) if (slots.has(x.key)) list[i] = rows[next++];
   }
-  function apply(projects, bots) {
+  function restore(projects, bots) {
     const layout = current?.preferences;
     if (!layout) return;
     if (bots) bots.fold = layout.bots.folded && !temporarilyOpen.has(bots.token);
@@ -58,6 +60,11 @@ function createLayoutSync(temporarilyOpen) {
       order(p.items, project.workspaceOrder);
       for (const w of p.items) w.fold = project.workspaces[w.key]?.folded === true && !temporarilyOpen.has(w.token);
     }
+  }
+  function apply(projects, bots, snapshot) {
+    // Fresh snapshots already carry Worker order and folds.
+    if (!snapshot || snapshot.workerId !== current?.workerId || snapshot.revision !== current?.revision)
+      restore(projects, bots);
     for (const operation of pending.values()) replay(projects, bots, operation);
   }
   return { accept, apply, enqueue, reject: id => pending.delete(id) };

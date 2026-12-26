@@ -987,8 +987,9 @@
     else submitLayout({ type: "setProjectFold", projectId: p.key, folded: p.fold });
   }
   function expandGroup(p, w) {
+    // A delayed storage read may still restore a folded preference.
     for (const group of [p, w]) {
-      if (!group?.fold) continue;
+      if (!group) continue;
       temporarilyOpen.add(group.token);
       group.fold = false;
     }
@@ -1148,7 +1149,7 @@
       if (beforeNavigation !== navigationVersion) return;
       layoutComplete = data.layoutComplete === true;
       syncLayout.accept(data.layout, true);
-      syncLayout.apply(data.projects, data.bots);
+      syncLayout.apply(data.projects, data.bots, data.layout);
       projects = data.projects;
       active = null;
       bots = data.bots;

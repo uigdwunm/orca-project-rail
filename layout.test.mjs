@@ -11,7 +11,7 @@ const project = JSON.stringify(["root", "p"]);
 const workspace = key => JSON.stringify([project, key]);
 
 // Exercise the actual panel refresh, fold and reorder paths without a browser.
-function panel(initial, repos = [{ id: "p", displayName: "P" }]) {
+function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, writeGate } = {}) {
   const saved = initial?.version === 2 ? { layoutV2: initial } : { layout: initial };
   const handlers = {}, activations = [];
   const handle = (name, fn) => (handlers[name] = fn);
@@ -19,8 +19,14 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }]) {
   let hostScope, worktrees, snapshots, truncated, active;
   const start = () => register({
     storage: {
-      get: key => structuredClone(saved[key]),
-      set: (key, value) => (saved[key] = structuredClone(value)),
+      get: async key => {
+        if (key === "layoutV2" && readGate) await readGate;
+        return structuredClone(saved[key]);
+      },
+      set: (key, value) => {
+        if (key === "layoutV2") writeGate?.();
+        saved[key] = structuredClone(value);
+      },
     },
     panels: { handle, post(name, data) {
       for (const listener of clients) listener(name, structuredClone(data));
@@ -161,6 +167,7 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }]) {
         api.document.onkeydown({ target, key, preventDefault() {} });
         await Promise.allSettled([response]);
       },
+      get warning() { return element.textContent; },
       get layout() { return saved.layoutV2; },
       get legacy() { return saved.layout; },
       displayed: () => structuredClone(api.displayed()),
@@ -561,12 +568,16 @@ test("重启后按新 Worker 的较低修订同步，旧通知不再生效", asy
   await b.fold("bots");
   await b.fold("a");
   await a.refresh();
+  const stale = await a.channel.request("snapshot", {});
   a.channel.receive = receive;
   await a.restart();
   await a.refresh();
   await b.refresh();
   await b.fold("bots");
   assert.deepEqual(a.displayed(), [false, true, ["a", true]]);
+  a.channel.receive(...late);
+  a.channel.request = () => stale;
+  await a.refresh();
   a.channel.receive(...late);
   assert.deepEqual(a.displayed(), b.displayed());
   await a.dispose();
@@ -583,4 +594,54 @@ test("布局请求失败清除乐观折叠，后续通知仍然生效", async ()
   await b.fold("p");
   assert.deepEqual(a.displayed(), [false, true, ["a", false]]);
   await a.dispose();
+});
+
+test("离线迁移期间两面板交错定位、折叠与排序，写入重试后重载只保留手动偏好", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  async function tick(ms) {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  }
+  const legacy = {
+    [project]: { order: ["a", "b", "c"] },
+    [workspace("b")]: { fold: true },
+    [workspace("c")]: { fold: true },
+  };
+  const gate = Promise.withResolvers();
+  let writes = 0;
+  const a = panel(structuredClone(legacy), undefined, {
+    readGate: gate.promise,
+    writeGate() { if (++writes <= 2) throw Error("offline"); },
+  });
+  const b = a.connect();
+  await a.show(["a", "c"], true, false, { offline: true });
+  await a.init();
+  await b.init();
+  await a.reveal({ project: "p", workspace: "c", tab: "c" });
+  await b.fold("a");
+  await a.drag("c");
+  await tick(500);
+  assert.equal(writes, 0);
+  gate.resolve();
+  await tick(0);
+  await tick(300);
+  await tick(1000);
+  await a.show(["a", "b", "c"], true);
+  await b.refresh();
+  assert.match(a.warning, /尚未保存/);
+  assert.deepEqual(b.displayed(), [false, false, ["c", true], ["b", true], ["a", true]]);
+  assert.deepEqual(a.displayed(), [false, false, ["c", false], ["b", true], ["a", true]]);
+  await a.next();
+  assert.deepEqual(a.activations, ["c"]);
+  await b.fold("bots");
+  await tick(3000);
+  await a.refresh();
+  assert.doesNotMatch(a.warning, /尚未保存/);
+  assert.equal(writes, 3);
+  assert.deepEqual(a.legacy, legacy);
+  await a.restart();
+  const reload = a.connect();
+  await reload.init();
+  assert.deepEqual(reload.displayed(), [true, false, ["c", true], ["b", true], ["a", true]]);
+  await reload.dispose();
 });
