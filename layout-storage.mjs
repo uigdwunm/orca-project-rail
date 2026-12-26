@@ -82,6 +82,58 @@ export async function readLayout(storage) {
   return { preferences, migrate: record(legacy) };
 }
 
-export function writeLayout(storage, { projectOrder, projects, bots }) {
+function writeLayout(storage, { projectOrder, projects, bots }) {
   return storage?.set("layoutV2", { version: 2, projectOrder, projects, bots });
+}
+
+export function createLayoutWriter(storage, warn) {
+  let failures = 0, disposed = false;
+  let pending, firstChange, deadline, timer, writing, warning;
+
+  function save(preferences) {
+    if (disposed) return;
+    pending = preferences;
+    if (failures) return;
+    const now = Date.now();
+    firstChange ??= now;
+    deadline = Math.min(now + 300, firstChange + 2000);
+    schedule();
+  }
+
+  function schedule() {
+    if (disposed || writing || !pending) return;
+    clearTimeout(timer);
+    if (deadline <= Date.now()) flush();
+    else timer = setTimeout(flush, deadline - Date.now());
+  }
+
+  function flush() {
+    const value = structuredClone(pending);
+    pending = firstChange = undefined;
+    writing = Promise.resolve().then(() => writeLayout(storage, value)).then(() => {
+      failures = 0;
+      warning = undefined;
+    }).catch(() => {
+      pending ??= value;
+      deadline = Date.now() + ([1000, 3000, 10000][failures++] ?? 30000);
+      if (failures === 2) {
+        warning = "布局修改尚未保存";
+        warn(warning);
+      }
+    }).finally(() => {
+      writing = undefined;
+      schedule();
+    });
+    return writing;
+  }
+
+  async function dispose() {
+    if (disposed) return writing;
+    disposed = true;
+    clearTimeout(timer);
+    if (writing) await writing;
+    if (pending) await flush();
+  }
+
+  return { save, dispose, get warning() { return warning; } };
 }

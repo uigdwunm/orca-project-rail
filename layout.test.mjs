@@ -170,16 +170,24 @@ test("工作区截断且消息时间不可用时，快照保留完整性标记�
   assert.equal(result.warning.match(/发送时间不可用/g)?.length, 1);
 });
 
-test("截断期间折叠和排序只改变可见项，缺失工作区保留原位置", async () => {
+test("截断期间折叠和排序只改变可见项，缺失工作区保留原位置", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
+  async function waitForSave() {
+    t.mock.timers.tick(300);
+    await new Promise(resolve => setImmediate(resolve));
+  }
   const p = panel();
   await p.show(["b", "a", "c"], true);
   await p.fold("a");
   await p.show(["b", "c"], false);
+  await waitForSave();
   assert.equal(p.layout.projects.p.workspaces.a.folded, true);
   await p.fold("b");
   await p.drag("c");
+  await waitForSave();
   assert.deepEqual(p.layout.projects.p.workspaceOrder, ["c", "a", "b"]);
   await p.show(["a", "b", "c"], true);
+  await p.dispose();
   assert.deepEqual(p.layout.projects.p.workspaceOrder, ["c", "a", "b"]);
   assert.equal(p.layout.projects.p.workspaces.a.folded, true);
   assert.equal(p.layout.projects.p.workspaces.b.folded, true);
