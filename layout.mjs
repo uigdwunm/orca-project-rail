@@ -1,4 +1,4 @@
-import { readLayout, writeLayout } from "./layout-storage.mjs";
+import { readLayout, createLayoutWriter } from "./layout-storage.mjs";
 
 function order(items, keys) {
   if (!keys) return;
@@ -42,7 +42,8 @@ function move(layout, op, visible) {
 }
 
 export function createLayout(storage, warn = () => {}) {
-  let preferences, protection, saveWarning, visible = new Map(), writes = Promise.resolve();
+  const writer = createLayoutWriter(storage, warn);
+  let preferences, protection, visible = new Map();
   async function initialize() {
     const result = await readLayout(storage);
     preferences = result.preferences;
@@ -58,15 +59,7 @@ export function createLayout(storage, warn = () => {}) {
   }
 
   function save() {
-    if (protection) return;
-    const value = structuredClone(preferences);
-    writes = writes.then(async () => {
-      await writeLayout(storage, value);
-      saveWarning = undefined;
-    }).catch(() => {
-      saveWarning = "布局修改尚未保存";
-      warn(saveWarning);
-    });
+    if (!protection) writer.save(preferences);
   }
 
   function apply(snapshot, { navigation = false } = {}) {
@@ -81,8 +74,8 @@ export function createLayout(storage, warn = () => {}) {
       for (const w of p.items) w.fold = project?.workspaces[w.key]?.folded === true;
     }
     if (navigation) return snapshot;
-    if (protection || saveWarning)
-      snapshot.warning = [snapshot.warning, protection || saveWarning].filter(Boolean).join(" · ");
+    if (protection || writer.warning)
+      snapshot.warning = [snapshot.warning, protection || writer.warning].filter(Boolean).join(" · ");
 
     visible = new Map(projects.map(p => [p.key, new Set(p.items.map(w => w.key))]));
     change(() => {
@@ -112,5 +105,5 @@ export function createLayout(storage, warn = () => {}) {
     return { ok };
   }
 
-  return { initialize, apply, dispatch, dispose: () => writes };
+  return { initialize, apply, dispatch, dispose: writer.dispose };
 }
