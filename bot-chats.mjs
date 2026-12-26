@@ -1,5 +1,10 @@
 // Orca may finish a bot run without ever creating a tab. Only keep IDs
 // in storage. Never persist the prompt or reply returned by bots.chats.
+const publicationWindow = 60_000;
+const activeStateLifetime = 5 * 60_000;
+const activeStates = new Set(["working", "blocked", "waiting", "permission", "unconfirmed"]);
+const terminalStates = new Set(["done", "failed", "interrupted"]);
+
 export function backgroundChats(call, storage, now = Date.now) {
   const cache = new Map();
   let owners, checked = -Infinity;
@@ -32,6 +37,24 @@ export function backgroundChats(call, storage, now = Date.now) {
     }
     const open = new Set(tabs.map(t => t.sessionId));
     const changes = events.filter(e => e?.workspace === workspace && !open.has(e.id));
+    // A notification can precede bots.chats, including during a failed refresh.
+    const time = now();
+    for (const [id, event] of entry.states) {
+      const age = time - event.receivedAt;
+      if (open.has(id) || (!entry.rows?.has(id) && age >= publicationWindow) ||
+          (activeStates.has(event.state) && age >= activeStateLifetime))
+        entry.states.delete(id);
+    }
+    for (const e of changes) {
+      if (typeof e.id !== "string" || !e.id ||
+          !(activeStates.has(e.state) || terminalStates.has(e.state))) continue;
+      const receivedAt = Number.isFinite(e.receivedAt) ? Math.min(time, e.receivedAt) : time;
+      if (receivedAt < entry.states.get(e.id)?.receivedAt) continue;
+      if (activeStates.has(e.state) && time - receivedAt >= activeStateLifetime) continue;
+      const stateStartedAt = Number.isFinite(e.stateStartedAt) && e.stateStartedAt > 0
+        ? e.stateStartedAt : undefined;
+      entry.states.set(e.id, { state: e.state, receivedAt, stateStartedAt });
+    }
     if (resume || changes.length || now() - entry.updated >= 60000 || entry.retry) {
       try {
         const { chats } = await call("bots.chats", { botId, excludeWorkers: true });
@@ -51,7 +74,6 @@ export function backgroundChats(call, storage, now = Date.now) {
         if (!entry.rows) throw error;
         warn(error);
       }
-      for (const e of changes) if (entry.rows.has(e.id)) entry.states.set(e.id, e);
     }
     const known = new Set(entry.saved?.known);
     const pending = new Set(entry.saved?.pending);
@@ -62,15 +84,19 @@ export function backgroundChats(call, storage, now = Date.now) {
       if (!pending.has(id)) continue;
       const live = w.agents.find(a => a.paneKey?.startsWith("structured-agent-session-" + id + ":"));
       const event = entry.states.get(id);
-      const state = ["failed", "interrupted"].includes(event?.state) ? event.state : "done";
       result.push({
         type: "agent-session", id: "agent-session:" + id, sessionId: id,
         title: row.title, background: true, time: row.time,
-        chatStatus: live ?? { state, stateStartedAt: row.time },
+        chatStatus: live ?? {
+          state: event?.state ?? "done",
+          stateStartedAt: event?.stateStartedAt ?? row.time,
+        },
       });
     }
     for (const id of pending) if (!entry.rows.has(id)) pending.delete(id);
-    for (const id of entry.states.keys()) if (!pending.has(id)) entry.states.delete(id);
+    for (const id of entry.states.keys()) {
+      if (!pending.has(id) && (known.has(id) || entry.rows.has(id))) entry.states.delete(id);
+    }
     await save(entry, entry.rows.keys(), pending);
     return result;
   }
@@ -79,6 +105,7 @@ export function backgroundChats(call, storage, now = Date.now) {
     const entry = cache.get(owners?.get(workspace));
     if (!entry?.saved?.pending.includes(id)) throw Error("后台对话已变更，请刷新");
     await save(entry, entry.saved.known, entry.saved.pending.filter(x => x !== id));
+    entry.states.delete(id);
   }
   return { list, dismiss };
 }

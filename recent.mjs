@@ -1,9 +1,9 @@
-// Only compare complete snapshots. A hidden or removed workspace is not a close.
+// Compare each workspace against its last complete observation.
 export function recentHistory(storage) {
   let previous = new Map(),
     entries,
     dirty = false;
-  return async (projects, sessions) => {
+  return async (projects, sessions, { incompleteWorkspaces, layoutComplete = true } = {}) => {
     const open = new Map(),
       owners = new Map();
     for (const p of projects) {
@@ -39,9 +39,18 @@ export function recentHistory(storage) {
     }
     const closedAt = Date.now();
     const closed = [];
-    for (const [session, tab] of previous)
-      if (!open.has(session) && owners.get(tab.workspace)?.key === tab.project)
-        closed.push({ ...tab, closedAt });
+    for (const [session, tab] of previous) {
+      if (open.has(session)) continue;
+      const owner = owners.get(tab.workspace);
+      if (!owner) {
+        // A partial inventory cannot establish removal or archival.
+        if (!layoutComplete) open.set(session, tab);
+        continue;
+      }
+      if (owner.key !== tab.project) continue;
+      if (incompleteWorkspaces?.has(tab.workspace)) open.set(session, tab);
+      else closed.push({ ...tab, closedAt });
+    }
     previous = open;
     const counts = new Map();
     const next = [...closed, ...entries].filter((r) => {

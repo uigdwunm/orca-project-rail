@@ -93,6 +93,16 @@
     font-weight: 650;
     padding-left: 5px;
   }
+  .host {
+    flex: none;
+    max-width: 45%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    color: var(--ink);
+    font-size: 11px;
+    font-weight: 500;
+  }
   .grip {
     width: 17px;
     flex: none;
@@ -921,6 +931,9 @@
     active,
     drag,
     layout = {},
+    layoutComplete = false,
+    hasCompleteLayout = false,
+    knownChats = new Map(),
     previous = "",
     serial = 0,
     busy = false,
@@ -931,8 +944,11 @@
     if (error.textContent !== msg) error.textContent = msg;
   }
   const request = (name, input = {}) => orca.plugin.request(name, input);
+  function savedOrder(parent) {
+    const order = layout[parent]?.order;
+    return Array.isArray(order) ? order : [];
+  }
   function attach(list, parent) {
-    const order = layout[parent]?.order || [];
     for (const x of list) {
       x.token = JSON.stringify([parent, x.key]);
       if (!ids.has(x.token)) ids.set(x.token, ++serial);
@@ -942,7 +958,7 @@
       else if (x.active) active = x;
     }
     if (list[0]?.items) {
-      const ranks = new Map(order.map((k, i) => [k, i]));
+      const ranks = new Map(savedOrder(parent).map((k, i) => [k, i]));
       list.sort(
         (a, b) =>
           (ranks.get(a.key) ?? Infinity) - (ranks.get(b.key) ?? Infinity),
@@ -950,11 +966,21 @@
     }
   }
   let saves = Promise.resolve();
+  function layoutOrder(parent, items) {
+    const keys = items.map(x => x.key);
+    if (layoutComplete) return keys;
+    // Replace only visible slots. Missing workspaces keep their positions.
+    const visible = new Set(keys);
+    let next = 0;
+    const merged = savedOrder(parent).map(key => visible.has(key) ? keys[next++] : key);
+    return merged.concat(keys.slice(next));
+  }
   function save() {
-    const data = { root: { order: projects.map((p) => p.key) } };
+    const data = layoutComplete ? {} : { ...layout };
+    data.root = { order: layoutOrder("root", projects) };
     if (bots) data[bots.token] = { fold: bots.fold };
     for (const p of projects) {
-      data[p.token] = { fold: p.fold, order: p.items.map((w) => w.key) };
+      data[p.token] = { fold: p.fold, order: layoutOrder(p.token, p.items) };
       for (const w of p.items) data[w.token] = { fold: w.fold };
     }
     if (JSON.stringify(layout) === JSON.stringify(data)) return;
@@ -985,9 +1011,13 @@
       // event.sessionId belongs to the provider. The Orca ID is in paneKey.
       const id = /^structured-agent-session-([^:]+):/.exec(event.paneKey)?.[1];
       if (id && event.workspaceId?.startsWith("folder:")) {
+        if (event.receivedAt < botEvents.get(id)?.receivedAt) return;
         botEvents.set(id, {
           id, workspace: event.workspaceId,
-          state: event.mainAgent?.outcome === "failed" ? "failed" : event.state,
+          state: ["failure", "failed"].includes(event.mainAgent?.outcome) ? "failed" : event.state,
+          ...(Number.isFinite(event.receivedAt) && { receivedAt: event.receivedAt }),
+          ...(Number.isFinite(event.mainAgent?.stateStartedAt) &&
+            { stateStartedAt: event.mainAgent.stateStartedAt }),
         });
       }
     }
@@ -1114,11 +1144,7 @@
         }
       }
       if (beforeNavigation !== navigationVersion) return;
-      const known = new Set(
-        projects.flatMap((p) =>
-          p.items.flatMap((w) => w.items.map((t) => t.key)),
-        ),
-      );
+      layoutComplete = data.layoutComplete === true;
       projects = data.projects;
       active = null;
       bots = data.bots;
@@ -1127,13 +1153,21 @@
       for (const id of expanded)
         if (!find(id)[2]?.agents?.length) expanded.delete(id);
 
-      if (previous)
-        for (const p of projects)
-          for (const w of p.items)
-            if (w.items.some((t) => !known.has(t.key))) {
-              p.fold = w.fold = false;
-            }
-      if (!data.warning.includes("截断")) save();
+      // A workspace omitted by a truncated response has not lost its chats.
+      const nextChats = layoutComplete ? new Map() : new Map(knownChats);
+      for (const p of projects) {
+        for (const w of p.items) {
+          const known = knownChats.get(w.token);
+          if (previous && (known || hasCompleteLayout) &&
+              w.items.some(t => !known?.has(t.key))) {
+            p.fold = w.fold = false;
+          }
+          nextChats.set(w.token, new Set(w.items.map(t => t.key)));
+        }
+      }
+      knownChats = nextChats;
+      hasCompleteLayout ||= layoutComplete;
+      save();
       previous = version;
       alertUser(data.warning);
       render();
@@ -1439,9 +1473,9 @@
       if (label.textContent !== t.bot) label.textContent = t.bot;
     }
     const origin = chat.querySelector(".origin");
-    const source = t.bot || project.name;
+    const source = t.bot || projectLabel(project);
     if (origin.textContent !== source) origin.textContent = source;
-    const location = project.name + " / " + (t.bot || workspace.name);
+    const location = projectLabel(project) + " / " + (t.bot || workspace.name);
     const description = [t.name, ...rowStates(t).map(s => label[s]), location].join(" · ");
     attribute(chat, "title", description);
     attribute(chat, "aria-label", description);
@@ -1449,6 +1483,10 @@
     updateTokens(chat, t);
     attribute(chat, "aria-pressed", active === t);
     el.classList.toggle("active", active === t);
+  }
+
+  function projectLabel(p) {
+    return p.host ? p.name + " · " + p.host : p.name;
   }
 
   function createGroup(n, workspace) {
@@ -1514,7 +1552,7 @@
     const head = el.firstElementChild;
     updateTokens(head, n);
     const toggle = head.firstElementChild;
-    const action = (n.fold ? "展开" : "收起") + n.name;
+    const action = (n.fold ? "展开" : "收起") + projectLabel(n);
     attribute(toggle, "title", action);
     attribute(toggle, "aria-label", action);
     attribute(toggle, "aria-expanded", !n.fold);
@@ -1526,6 +1564,16 @@
     } else {
       const cut = toggle.querySelector(".cut");
       if (cut.textContent !== n.name) cut.textContent = n.name;
+      let host = toggle.querySelector(".host");
+      if (!n.host) host?.remove();
+      else {
+        if (!host) {
+          host = document.createElement("span");
+          host.className = "host";
+          toggle.append(host);
+        }
+        if (host.textContent !== n.host) host.textContent = n.host;
+      }
     }
     let states = [];
     if (n.fold) {
@@ -1630,7 +1678,7 @@
     const key = recentBox.dataset.project;
     const p = key === bots?.key ? bots : projects.find(x => x.key === key);
     if (!p) return recentBox.close();
-    $("#recent-project").textContent = p.name;
+    $("#recent-project").textContent = projectLabel(p);
     const rows = p.recent ?? [];
     $("#recent-empty").hidden = rows.length > 0;
     reconcile(recentList, rows, r => r.session, () => {

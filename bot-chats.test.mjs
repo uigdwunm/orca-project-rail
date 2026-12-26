@@ -2,11 +2,11 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { register } from "./worker.mjs";
 
-function setup() {
-  const workspace = "folder:one", saved = {}, calls = [], tabs = [], agents = [];
+function setup(plugins = [{ pluginKey: "local.project-rail", publisher: "local", isDev: true, status: "running", panels: [{ id: "rail" }] }]) {
+  const workspace = "folder:one", saved = {}, calls = [], tabs = [], agents = [], logs = [];
   const chat = id => ({ id, title: "日报 " + id, lastActivityAt: 100, lastSaid: "private" });
   const chats = [chat("old"), { ...chat("home"), home: true }];
-  const frame = { worktree: workspace, tabs };
+  const frame = { worktree: workspace, tabs }, posts = [];
   async function call(method, args) {
     calls.push(method);
     switch (method) {
@@ -20,26 +20,33 @@ function setup() {
       case "bots.chats.open":
         assert.deepEqual(args, { bot: "owner", chatId: "new", focus: true });
         frame.activeTabId = "native";
-        tabs.push({ id: "native", type: "agent-session", sessionId: args.chatId, title: "已读",
+        if (!tabs.some(t => t.id === "native")) tabs.push({ id: "native", type: "agent-session", sessionId: args.chatId, title: "已读",
           chatStatus: { state: "done", mainAgent: { stateStartedAt: 1 } } });
         return { focused: true };
+      case "agentSession.conversationOutline": return { humanMessagesOnly: true, entries: [] };
+      case "plugins.list": return plugins;
       case "plugins.open": return {};
       case "ui.get": return { ui: {} };
       case "session.tabs.close": tabs.pop(); return {};
       default: throw Error(method);
     }
   }
-  function start() {
+  function start(openError) {
     const handlers = {};
     register({
+      log: message => logs.push(message),
       storage: { get: k => saved[k], set: (k, v) => saved[k] = structuredClone(v) },
-      panels: { handle: (key, fn) => handlers[key] = fn },
-    }, call, async () => []);
+      panels: { handle: (key, fn) => handlers[key] = fn, post: (name, data) => posts.push([name, data]) },
+      commands: { register: (key, fn) => handlers[key] = fn },
+    }, async (method, args) => {
+      if (openError && method === "plugins.open") throw openError;
+      return call(method, args);
+    }, async () => []);
     return handlers;
   }
   const action = (row, op) => ({ project: "bots", workspace, tab: row.key, op });
   const event = state => ({ events: [{ workspace, state, id: "new" }] });
-  return { start, calls, chat, chats, event, agents, saved, action };
+  return { start, calls, logs, frame, posts, chat, chats, event, agents, saved, action };
 }
 
 test("Bot 后台事件只补新对话，重启保留，选择后与原生标签合并，关闭不复活", async () => {
@@ -86,7 +93,7 @@ test("事件早于对话记录时下轮重查，失败状态与已完成区分",
   await h.snapshot();
   await h.snapshot(event("working"));
   chats.push(chat("new"));
-  assert.equal((await h.snapshot()).bots.items.length, 1);
+  assert.equal((await h.snapshot()).bots.items[0].state, "run");
   assert.equal((await h.snapshot(event("failed"))).bots.items[0].state, "fail");
 });
 
@@ -112,4 +119,121 @@ test("校准时接口短暂失败不误关后台对话，其他工作区的事�
   assert.deepEqual(warnings, ["offline"]);
   assert.equal((await list([])).length, 1);
   assert.equal(reads, 4);
+});
+
+test("无法确认插件时保留已激活的 Bot 对话，不打开其他面板", async () => {
+  const { start, calls, logs, chat, chats, event, action } = setup([]);
+  const h = start();
+  await h.snapshot();
+  chats.push(chat("new"));
+  const [row] = (await h.snapshot(event("done"))).bots.items;
+  const result = await h.action(action(row, "select"));
+  assert.equal(result.ok, true);
+  assert.match(logs[0], /未能恢复项目导航.*实例/);
+  assert.equal(calls.includes("plugins.open"), false);
+  assert.equal((await h.snapshot()).bots.items[0].key, "native");
+});
+
+test("快捷键已切换 Bot 时，侧栏恢复失败也不触发原生回退", async () => {
+  const { start, chat, chats, event, calls } = setup([]);
+  const h = start();
+  await h.snapshot();
+  chats.push(chat("new"));
+  await h.snapshot(event("done"));
+  assert.equal(await h.nextUnread(), "已切换对话");
+  assert.ok(calls.includes("plugins.list"));
+  assert.equal((await h.snapshot()).bots.items[0].key, "native");
+});
+
+test("最近关闭的 Bot 已恢复时，打开侧栏失败只记录阶段和错误码", async () => {
+  const { start, logs, chat, chats, event, action } = setup();
+  const h = start(Object.assign(Error("private"), { code: "unavailable" }));
+  await h.snapshot();
+  chats.push(chat("new"));
+  const [row] = (await h.snapshot(event("done"))).bots.items;
+  await h.action(action(row, "close"));
+  const [closed] = (await h.snapshot()).bots.recent;
+  const result = await h.action({ ...action(row, "restore"), session: closed.session });
+  assert.equal(result.ok, true);
+  const { bots } = await h.snapshot();
+  assert.equal(bots.items[0].active, true);
+  assert.deepEqual(bots.recent, []);
+  assert.match(logs[0], /未能恢复项目导航.*plugins.open.*unavailable/);
+  assert.ok(!logs.join("").includes("private"));
+});
+
+for (const via of ["快捷键", "点击"]) {
+  test(via + "打开后台 Bot 后使用原生标签定位，刷新前切走仍可回退", async () => {
+    const { start, chat, chats, event, action, frame, posts } = setup();
+    frame.tabs.push({ id: "previous", type: "agent-session", sessionId: "old" });
+    frame.activeTabId = "previous";
+    const h = start();
+    await h.snapshot();
+    chats.push(chat("new"));
+    const { bots } = await h.snapshot(event("done"));
+    const row = bots.items.find(t => t.backgroundSession === "new");
+    if (via === "快捷键") {
+      await h.nextUnread();
+      assert.deepEqual(posts, [["revealChat", {
+        project: "bots", workspace: frame.worktree, tab: "native",
+      }]]);
+    } else {
+      assert.equal((await h.action(action(row, "select"))).ok, true);
+    }
+    assert.equal(frame.activeTabId, "native");
+    frame.activeTabId = "previous";
+    assert.equal(await h.previousChat(), "已切换对话");
+    assert.equal(frame.activeTabId, "native");
+    assert.equal(posts.at(-1)[1].tab, "native");
+  });
+}
+
+test("仅有事件时等待确认优先于完成未读和工作中，按状态开始时间排序", async () => {
+  const { start, chats, chat, frame } = setup();
+  const h = start();
+  await h.snapshot();
+  const events = ["working", "done", "blocked", "waiting"].map((state, i) => ({
+    state, id: i === 3 ? "new" : state, workspace: frame.worktree, stateStartedAt: 40 - i,
+  }));
+  for (const [i, e] of events.entries()) chats.push({ ...chat(e.id), lastActivityAt: 100 + i });
+  const { bots } = await h.snapshot({ events });
+  assert.deepEqual(bots.items.map(t => t.state), ["wait", "wait", "new", "run"]);
+  assert.equal(await h.nextUnread(), "已切换对话");
+  assert.equal(frame.tabs[0].sessionId, "new");
+});
+
+test("后台事件迟到不覆盖新状态，实时快照优先，过期运行状态不再使用", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000000 });
+  const { start, chats, chat, agents, event } = setup();
+  const h = start();
+  await h.snapshot();
+  chats.push(chat("new"));
+  const status = async (state, receivedAt) => {
+    const input = state ? event(state) : {};
+    if (state) input.events[0].receivedAt = receivedAt;
+    return (await h.snapshot(input)).bots.items[0].state;
+  };
+  assert.equal(await status("waiting", Date.now()), "wait");
+  assert.equal(await status("working", Date.now() - 5), "wait");
+  agents.push({ paneKey: "structured-agent-session-new:p", state: "working" });
+  assert.equal(await status(), "run");
+  agents.pop();
+  t.mock.timers.tick(10);
+  assert.equal(await status("working", Date.now()), "run");
+  t.mock.timers.tick(300001);
+  assert.equal(await status(), "new");
+  assert.equal(await status("waiting", Date.now() - 400000), "new");
+});
+
+test("未匹配事件一分钟后失效，后续完成事件立即结束等待", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000000 });
+  const { start, chats, chat, event } = setup();
+  const h = start();
+  await h.snapshot();
+  await h.snapshot(event("blocked"));
+  t.mock.timers.tick(60000);
+  chats.push(chat("new"));
+  assert.equal((await h.snapshot()).bots.items[0].state, "new");
+  assert.equal((await h.snapshot(event("waiting"))).bots.items[0].state, "wait");
+  assert.equal((await h.snapshot(event("done"))).bots.items[0].state, "new");
 });
