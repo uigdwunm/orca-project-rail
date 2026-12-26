@@ -6,9 +6,50 @@ function order(items, keys) {
   items.sort((a, b) => (rank.get(a.key) ?? Infinity) - (rank.get(b.key) ?? Infinity));
 }
 
-function reconcile(previous, items, complete) {
-  const keys = items.map(item => item.key);
-  return complete ? keys : [...new Set([...previous, ...keys])];
+function reconcile(layout, groups, hidden, complete) {
+  // Only a full catalog can remove keys. Hidden projects keep their slots.
+  const keep = id => groups.has(id) || hidden.has(id);
+  if (hidden) {
+    layout.projectOrder = layout.projectOrder.filter(keep);
+    for (const id of Object.keys(layout.projects))
+      if (!keep(id)) delete layout.projects[id];
+  }
+  layout.projectOrder = [...new Set([...layout.projectOrder, ...groups.keys()])];
+  for (const [id, keys] of groups) {
+    const project = layout.projects[id] ??= {
+      folded: false, workspaceOrder: [], workspaces: Object.create(null),
+    };
+    if (complete.has(id)) {
+      project.workspaceOrder = project.workspaceOrder.filter(key => keys.has(key));
+      for (const key of Object.keys(project.workspaces))
+        if (!keys.has(key)) delete project.workspaces[key];
+    }
+    project.workspaceOrder = [...new Set([...project.workspaceOrder, ...keys])];
+    for (const key of keys) project.workspaces[key] ??= { folded: false };
+  }
+}
+
+// Track discovery independently of temporary moves, without retaining refresh snapshots.
+function remember(pending, visible, hidden) {
+  const { groups, complete } = pending;
+  if (hidden) {
+    pending.hidden = hidden;
+    for (const id of groups.keys()) {
+      if (!visible.has(id) && !hidden.has(id)) {
+        groups.delete(id);
+        complete.delete(id);
+      }
+    }
+  }
+  for (const [id, keys] of visible) {
+    if (!groups.has(id)) groups.set(id, new Set());
+    const seen = groups.get(id);
+    if (hidden) {
+      complete.add(id);
+      for (const key of seen) if (!keys.has(key)) seen.delete(key);
+    }
+    for (const key of keys) seen.add(key);
+  }
 }
 
 function setFold(layout, op, visible) {
@@ -43,11 +84,53 @@ function move(layout, op, visible) {
 
 export function createLayout(storage, warn = () => {}) {
   const writer = createLayoutWriter(storage, warn);
-  let preferences, protection, visible = new Map();
-  async function initialize() {
-    const result = await readLayout(storage);
+  let preferences = { projects: Object.create(null), projectOrder: [], bots: { folded: false } };
+  let protection, visible = new Map();
+  let pending = { groups: new Map(), complete: new Set(), operations: [] };
+  let failures = 0, timer, disposed = false, initialRead;
+
+  function initialize() {
+    return initialRead ??= load();
+  }
+
+  function failed() {
+    timer = setTimeout(load, [1000, 3000, 10000][failures++] ?? 30000);
+    if (failures === 2) {
+      protection = "布局读取失败，修改尚未保存";
+      warn(protection);
+    }
+  }
+
+  async function load() {
+    if (disposed || !pending) return;
+    // A stalled storage call cannot be cancelled. Only the current attempt may recover.
+    const attempt = failures;
+    timer = setTimeout(failed, 10000);
+    let result;
+    try {
+      result = await readLayout(storage);
+    } catch {
+      if (disposed || attempt !== failures) return;
+      clearTimeout(timer);
+      failed();
+      return;
+    }
+    if (disposed || attempt !== failures) return;
+    clearTimeout(timer);
     preferences = result.preferences;
     protection = result.protection;
+    const { operations, groups, hidden, complete } = pending;
+    pending = undefined;
+    change(() => {
+      reconcile(preferences, groups, hidden, complete);
+      for (const op of operations) {
+        if (op.type === "move") {
+          const group = op.level === "workspace" ? groups.get(op.projectId) : groups;
+          op.visibleIds = op.visibleIds.filter(id => group?.has(id));
+          move(preferences, op, groups);
+        } else setFold(preferences, op, groups);
+      }
+    });
     if (result.migrate) save();
   }
 
@@ -59,12 +142,17 @@ export function createLayout(storage, warn = () => {}) {
   }
 
   function save() {
-    if (!protection) writer.save(preferences);
+    if (!pending && !protection) writer.save(preferences);
   }
 
   function apply(snapshot, { navigation = false } = {}) {
-    if (!preferences) return snapshot;
     const { projects, bots, layoutComplete } = snapshot;
+    if (!navigation) {
+      visible = new Map(projects.map(p => [p.key, new Set(p.items.map(w => w.key))]));
+      const hidden = layoutComplete === true ? new Set(snapshot.hiddenProjectIds) : undefined;
+      if (pending) remember(pending, visible, hidden);
+      change(() => reconcile(preferences, visible, hidden, hidden ? visible : new Set()));
+    }
     bots.fold = preferences.bots.folded;
     order(projects, preferences.projectOrder);
     for (const p of projects) {
@@ -76,38 +164,24 @@ export function createLayout(storage, warn = () => {}) {
     if (navigation) return snapshot;
     if (protection || writer.warning)
       snapshot.warning = [snapshot.warning, protection || writer.warning].filter(Boolean).join(" · ");
-
-    visible = new Map(projects.map(p => [p.key, new Set(p.items.map(w => w.key))]));
-    change(() => {
-      const complete = layoutComplete === true;
-      // A full catalog can still contain projects hidden from the sidebar.
-      const hidden = new Set(snapshot.hiddenProjectIds);
-      if (complete) preferences.projectOrder = preferences.projectOrder.filter(id => visible.has(id) || hidden.has(id));
-      preferences.projectOrder = reconcile(preferences.projectOrder, projects, false);
-      if (complete) for (const id of Object.keys(preferences.projects))
-        if (!visible.has(id) && !hidden.has(id)) delete preferences.projects[id];
-      for (const p of projects) {
-        const project = preferences.projects[p.key] ??= {
-          folded: false, workspaceOrder: [], workspaces: Object.create(null),
-        };
-        project.workspaceOrder = reconcile(project.workspaceOrder, p.items, complete);
-        if (complete) for (const id of Object.keys(project.workspaces))
-          if (!visible.get(p.key).has(id)) delete project.workspaces[id];
-        for (const w of p.items) project.workspaces[w.key] ??= { folded: false };
-      }
-    });
     snapshot.preferences = structuredClone(preferences);
     return snapshot;
   }
 
   function dispatch(op) {
-    if (!preferences) return { ok: false };
     let ok;
     change(() => {
       ok = op?.type === "move" ? move(preferences, op, visible) : setFold(preferences, op, visible);
     });
+    if (ok && pending) pending.operations.push(structuredClone(op));
     return { ok, preferences: structuredClone(preferences) };
   }
 
-  return { initialize, apply, dispatch, dispose: writer.dispose };
+  function dispose() {
+    disposed = true;
+    clearTimeout(timer);
+    return writer.dispose();
+  }
+
+  return { initialize, apply, dispatch, dispose };
 }
