@@ -940,6 +940,7 @@
     reading = false;
   const ids = new Map();
   function alertUser(msg) {
+    if (msg instanceof Error) msg = msg.message;
     const error = $("#error");
     if (error.textContent !== msg) error.textContent = msg;
   }
@@ -973,9 +974,9 @@
     let result;
     try {
       result = await request("layout", input);
-    } catch {
+    } catch (cause) {
       if (syncLayout.reject(input.operationId)) paintLayout();
-      alertUser("布局操作失败");
+      alertUser(new Error("布局操作失败", { cause }));
       return;
     }
     receiveLayout(result);
@@ -1158,14 +1159,21 @@
       for (const id of expanded)
         if (!find(id)[2]?.agents?.length) expanded.delete(id);
 
-      // A workspace omitted by a truncated response has not lost its chats.
-      const nextChats = layoutComplete ? new Map() : new Map(knownChats);
+      // Hidden projects and truncated workspaces can return with the same chats.
+      const nextChats = new Map(knownChats);
+      if (layoutComplete) {
+        const retained = new Set(data.hiddenProjectIds);
+        for (const id of nextChats.keys()) if (!retained.has(id)) nextChats.delete(id);
+      }
       for (const p of projects) {
+        const previousChats = knownChats.get(p.key);
+        const chats = layoutComplete ? new Map() : new Map(previousChats);
+        nextChats.set(p.key, chats);
         for (const w of p.items) {
-          const known = knownChats.get(w.token);
+          const known = previousChats?.get(w.key);
           if (w.tabsMissing) {
             // null marks an existing workspace whose tabs have never loaded.
-            nextChats.set(w.token, known ?? null);
+            chats.set(w.key, known ?? null);
             continue;
           }
           const sessions = w.items.map(t => t.sessionId ?? t.key);
@@ -1173,7 +1181,7 @@
               sessions.some(id => !known?.has(id))) {
             expandGroup(p, w);
           }
-          nextChats.set(w.token, new Set(sessions));
+          chats.set(w.key, new Set(sessions));
         }
       }
       knownChats = nextChats;
@@ -2161,6 +2169,7 @@
     }
     orca.plugin.on("layoutChanged", receiveLayout);
     orca.plugin.on("revealChat", (target) => {
+      if (document.hidden) return;
       navigationVersion++;
       pendingReveal = target;
       previous = "";

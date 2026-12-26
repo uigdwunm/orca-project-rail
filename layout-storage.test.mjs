@@ -173,7 +173,7 @@ test("慢写入期间可立即操作和导航，只追加保存最新结果", as
 test("迁移连续失败按 1、3、10、30、30 秒重试，合并修改并在恢复后清除提示", async t => {
   const tick = clock(t);
   const saved = { layout: { root: { order: ["b", "a"] } } };
-  const warnings = [];
+  const warnings = [], errors = [];
   let attempts = 0;
   const layout = createLayout({
     ...storage(saved),
@@ -181,7 +181,7 @@ test("迁移连续失败按 1、3、10、30、30 秒重试，合并修改并在�
       if (++attempts <= 5) throw Error("private");
       saved[key] = value;
     },
-  }, message => warnings.push(message));
+  }, (message, error) => { warnings.push(message); errors.push(error); });
   await layout.initialize();
   await tick(300);
   const delays = [1000, 3000, 10000, 30000, 30000];
@@ -196,6 +196,7 @@ test("迁移连续失败按 1、3、10、30、30 秒重试，合并修改并在�
     assert.equal(attempts, index + 2);
   }
   assert.deepEqual(warnings, ["布局修改尚未保存"]);
+  assert.equal(errors[0].cause.message, "private");
   assert.equal(layout.apply(snapshot()).warning, undefined);
   await layout.dispose();
   const reload = createLayout(storage(saved));
@@ -233,6 +234,7 @@ test("退出时等待旧写入并尝试保存最新结果，即使失败也不�
 
 test("读取失败期间仅折叠 B，恢复后首次写入失败仍可重载原顺序和折叠", async t => {
   const tick = clock(t);
+  const errors = [];
   let reads = 0, writes = 0, saved = { version: 2, projectOrder: ["c", "a", "b"], bots: { folded: true } };
   const layout = createLayout({
     get() {
@@ -243,7 +245,7 @@ test("读取失败期间仅折叠 B，恢复后首次写入失败仍可重载原
       if (++writes === 1) throw Error("offline");
       saved = value;
     },
-  });
+  }, (_, error) => errors.push(error));
   const list = () => ({ projects: ["a", "b", "c"].map(key => ({ key, items: [] })), bots: {}, layoutComplete: true });
   await layout.initialize();
   layout.apply(list());
@@ -260,6 +262,7 @@ test("读取失败期间仅折叠 B，恢复后首次写入失败仍可重载原
   await tick(300);
   await tick(1000);
   assert.equal(writes, 2);
+  assert.equal(errors[0].cause.message, "private");
   await layout.dispose();
   const reload = createLayout(storage({ layoutV2: saved }));
   await reload.initialize();
@@ -355,4 +358,30 @@ test("重复初始化共用读取，退出后即使延迟返回也不写入或�
   await tick(30000);
   assert.equal(reads, 1);
   assert.equal(writes, 0);
+});
+
+test("读取挂起期间完整删除再添加的项目和工作区不继承原偏好或旧操作", async () => {
+  let resolve;
+  const layout = createLayout({ set() {}, get: () => new Promise(done => { resolve = done; }) });
+  const ready = layout.initialize();
+  const list = full => ({
+    bots: {}, layoutComplete: true,
+    projects: [
+      ...(full ? [{ key: "a", items: [] }] : []),
+      { key: "b", items: full ? [{ key: "x" }, { key: "y" }] : [{ key: "y" }] },
+    ],
+  });
+  layout.apply(list(true));
+  layout.dispatch({ type: "setProjectFold", projectId: "a", folded: true });
+  layout.dispatch({ type: "setWorkspaceFold", projectId: "b", workspaceId: "x", folded: true });
+  layout.apply(list(false));
+  layout.apply(list(true));
+  resolve({ version: 2, projectOrder: ["a", "b"], projects: {
+    a: { folded: true }, b: { folded: true, workspaceOrder: ["x", "y"], workspaces: { x: { folded: true } } },
+  } });
+  await ready;
+  const { projects } = layout.apply(list(true));
+  assert.deepEqual(projects.map(p => [p.key, p.fold]), [["b", true], ["a", false]]);
+  assert.deepEqual(projects[0].items.map(w => [w.key, w.fold]), [["y", false], ["x", false]]);
+  await layout.dispose();
 });

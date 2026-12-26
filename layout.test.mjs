@@ -131,6 +131,7 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
         await api.refresh();
         await Promise.allSettled([response]);
       },
+      setHidden: hidden => (api.document.hidden = hidden),
       chat: api.chat, init: api.init, channel, connect, refresh: api.refresh,
       async restart() { await dispose(); dispose = start(); },
       seedRecent: row => (saved.recentClosed = [row]),
@@ -590,6 +591,7 @@ test("布局请求失败清除乐观折叠，后续通知仍然生效", async ()
   await b.init();
   a.channel.request = async () => { throw Error("disconnected"); };
   await a.fold("a");
+  assert.equal(a.warning, "布局操作失败");
   assert.deepEqual(a.displayed(), [false, false, ["a", false]]);
   await b.fold("p");
   assert.deepEqual(a.displayed(), [false, true, ["a", false]]);
@@ -644,4 +646,55 @@ test("离线迁移期间两面板交错定位、折叠与排序，写入重试�
   await reload.init();
   assert.deepEqual(reload.displayed(), [true, false, ["c", true], ["b", true], ["a", true]]);
   await reload.dispose();
+});
+
+test("完整刷新时隐藏项目再显示，旧会话保留两级折叠", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  const repo = { id: "p", displayName: "P" };
+  const p = panel(undefined, [repo]);
+  await p.show(["a"], true);
+  await p.fold("a");
+  await p.fold("p");
+  repo.hiddenFromSidebar = true;
+  t.mock.timers.tick(60001);
+  await p.show([], true);
+  assert.deepEqual(p.order(), []);
+  repo.hiddenFromSidebar = false;
+  t.mock.timers.tick(60001);
+  await p.show(["a"], true);
+  assert.deepEqual(p.displayed(), [false, true, ["a", true]]);
+  await p.dispose();
+});
+
+test("共享快捷键定位只临时展开前台面板", async () => {
+  const a = panel(), b = a.connect();
+  await a.show(["a"], true);
+  await a.init();
+  await b.init();
+  await a.fold("a");
+  await a.fold("p");
+  b.setHidden(true);
+  await a.next();
+  b.setHidden(false);
+  await b.refresh();
+  assert.deepEqual(a.displayed(), [false, false, ["a", false]]);
+  assert.deepEqual(b.displayed(), [false, true, ["a", true]]);
+  await a.dispose();
+});
+
+test("布局通知失败只记录操作和异常类型，确认仍成功", async () => {
+  const logs = [];
+  let dispatch;
+  const dispose = register({
+    panels: {
+      handle(name, fn) { if (name === "layout") dispatch = fn; },
+      post() { throw new TypeError("private"); },
+    },
+    commands: { register() {} },
+    log: (...args) => logs.push(args),
+  }, async () => {});
+  assert.ok(dispatch({ operationId: "one", type: "setBotsFold", folded: true }).ok);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(logs, [["布局通知失败（TypeError）"]]);
+  await dispose();
 });

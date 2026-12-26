@@ -86,6 +86,10 @@ function writeLayout(storage, { projectOrder, projects, bots }) {
   return storage?.set("layoutV2", { version: 2, projectOrder, projects, bots });
 }
 
+export function retryDelay(failures) {
+  return [1000, 3000, 10000][failures] ?? 30000;
+}
+
 export function createLayoutWriter(storage, warn) {
   let failures = 0, disposed = false;
   let pending, firstChange, deadline, timer, writing, warning;
@@ -113,12 +117,12 @@ export function createLayoutWriter(storage, warn) {
     writing = Promise.resolve().then(() => writeLayout(storage, value)).then(() => {
       failures = 0;
       warning = undefined;
-    }).catch(() => {
+    }).catch(cause => {
       pending ??= value;
-      deadline = Date.now() + ([1000, 3000, 10000][failures++] ?? 30000);
+      deadline = Date.now() + retryDelay(failures++);
       if (failures === 2) {
         warning = "布局修改尚未保存";
-        warn(warning);
+        warn(warning, new Error(warning, { cause }));
       }
     }).finally(() => {
       writing = undefined;

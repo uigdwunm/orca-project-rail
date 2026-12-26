@@ -431,7 +431,12 @@ export default function activate(orca) {
 }
 
 export function register(orca, call, load, loadTasks) {
-  const layout = createLayout(orca.storage, message => orca.log?.(message));
+  function reportLayoutFailure(error) {
+    const type = error.cause instanceof TypeError ? "TypeError"
+      : error.cause instanceof RangeError ? "RangeError" : "Error";
+    orca.log?.(error.message + "（" + type + "）");
+  }
+  const layout = createLayout(orca.storage, (_, error) => reportLayoutFailure(error));
   const workerId = randomUUID();
   const accepted = new Set(), folds = new Map();
   let revision = 0, preferences;
@@ -458,10 +463,10 @@ export function register(orca, call, load, loadTasks) {
     accepted.add(operationId);
     const ack = { ok: true, operationId, ...sharedLayout(result.preferences, operation) };
     void Promise.resolve().then(() => orca.panels.post("layoutChanged", ack))
-      .catch(() => orca.log?.("布局通知失败"));
+      .catch(cause => reportLayoutFailure(new Error("布局通知失败", { cause })));
     return ack;
   });
-  void layout.initialize().catch(() => orca.log?.("布局读取失败"));
+  void layout.initialize().catch(cause => reportLayoutFailure(new Error("布局读取失败", { cause })));
   orca.panels.handle("overview", overviewReader(loadUsage, orca.storage));
   const background = orca.storage && backgroundChats(call, orca.storage);
   const read = snapshotReader(
