@@ -1323,7 +1323,7 @@ test("最近关闭保留完整长标题，重载后仍可区分末尾内容", as
   assert.equal(project.recent[0].name, tab.name);
 });
 
-function navigationFixture(count, loadTasks, loadUsage) {
+function navigationFixture(count, loadTasks, loadUsage, storage) {
   const { tabs, call } = fixture();
   tabs.splice(0, tabs.length, ...Array.from({ length: count }, (_, i) => ({
     ...tabs[0], id: String(i), sessionId: String(i),
@@ -1334,7 +1334,7 @@ function navigationFixture(count, loadTasks, loadUsage) {
   register({
     panels: { handle, post: (...args) => posts.push(args) },
     commands: { register: handle },
-    storage: loadUsage && { get() {}, set() {} },
+    storage: storage ?? (loadUsage && { get() {}, set() {} }),
   }, async (method, params) => {
     if (method === "session.tabs.listAll")
       return { snapshots: [{ worktree: "w", activeTabId: active, tabs }] };
@@ -1353,6 +1353,20 @@ function navigationFixture(count, loadTasks, loadUsage) {
     setFailure(value) { fail = value; },
   };
 }
+
+test("布局未读完时前进和后退直接按默认顺序导航", async () => {
+  const pending = Promise.withResolvers();
+  const { handlers, activations } = navigationFixture(2, undefined, async () => [], {
+    get: () => pending.promise, set() {},
+  });
+  try {
+    assert.equal(await handlers.nextUnread(), "已切换对话");
+    assert.equal(await handlers.previousChat(), "已切换对话");
+    assert.deepEqual(activations, ["1", "0"]);
+  } finally {
+    pending.resolve();
+  }
+});
 
 test("取消排队的回退和正在读数据的前进后，不切换、不通知面板", async () => {
   const entered = Promise.withResolvers(), release = Promise.withResolvers();

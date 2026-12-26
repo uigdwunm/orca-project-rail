@@ -1,3 +1,4 @@
+import { createLayout } from "./layout.mjs";
 import { backgroundChats } from "./bot-chats.mjs";
 import { networkReader } from "./network.mjs";
 import { responseMonitor } from "./response.mjs";
@@ -381,15 +382,7 @@ function navigationId(workspace, tab) {
   return JSON.stringify([workspace, tab]);
 }
 
-function navigationRows({ projects, bots }, layout) {
-  function ordered(items, parent) {
-    const order = layout?.[parent]?.order;
-    if (!Array.isArray(order)) return items;
-    const rank = new Map(order.map((key, i) => [key, i]));
-    return [...items].sort(
-      (a, b) => (rank.get(a.key) ?? Infinity) - (rank.get(b.key) ?? Infinity),
-    );
-  }
+function navigationRows({ projects, bots }) {
   const rows = [];
   function add(project, workspace, chat) {
     rows.push({
@@ -400,8 +393,8 @@ function navigationRows({ projects, bots }, layout) {
     });
   }
   for (const chat of bots.items) add(bots.key, chat.workspace, chat);
-  for (const p of ordered(projects, "root"))
-    for (const w of ordered(p.items, JSON.stringify(["root", p.key])))
+  for (const p of projects)
+    for (const w of p.items)
       for (const chat of w.items) add(p.key, w.key, chat);
   return rows;
 }
@@ -422,11 +415,19 @@ export function railPluginKey(plugins, directory = import.meta.dirname) {
   return matches[0].pluginKey;
 }
 
+let disposeLayout;
+export function deactivate() {
+  return disposeLayout?.();
+}
+
 export default function activate(orca) {
-  register(orca, runtime(), undefined, readDispatches);
+  disposeLayout = register(orca, runtime(), undefined, readDispatches);
 }
 
 export function register(orca, call, load, loadTasks) {
+  const layout = createLayout(orca.storage, message => orca.log?.(message));
+  orca.panels.handle("layout", layout.dispatch);
+  void layout.initialize().catch(() => orca.log?.("布局读取失败"));
   orca.panels.handle("overview", overviewReader(loadUsage, orca.storage));
   const background = orca.storage && backgroundChats(call, orca.storage);
   const read = snapshotReader(
@@ -472,20 +473,17 @@ export function register(orca, call, load, loadTasks) {
     stats = stats.then(complete, complete);
     return { ready: stats };
   });
-  orca.panels.handle("snapshot", async (input) => (await snapshot(input)).ready);
+  orca.panels.handle("snapshot", async (input) => layout.apply(await (await snapshot(input)).ready));
 
   // Skip usage, recent-close and response monitoring on the shortcut path.
   const readTabs = makeReader(call, Date.now, null, null, null, null, loadTasks, background, null);
   async function navigate(back, stopped) {
     let reason = stopped();
     if (reason) return reason;
-    const [snapshot, layout] = await Promise.all([
-      readTabs({ structure: true }),
-      orca.storage?.get("layout"),
-    ]);
+    const snapshot = layout.apply(await readTabs({ structure: true }), { navigation: true });
     reason = stopped();
     if (reason) return reason;
-    const rows = navigationRows(snapshot, layout);
+    const rows = navigationRows(snapshot);
     const index = rows.findIndex((row) => row.active);
     visit(rows[index]?.id);
     let target;
@@ -557,6 +555,8 @@ export function register(orca, call, load, loadTasks) {
       visit(navigationId(input.workspace, result.tab));
     return result;
   }));
+  return layout.dispose;
+
   async function action(input, snapshot = last, stopped) {
     function request(method, params) {
       const reason = stopped?.();
