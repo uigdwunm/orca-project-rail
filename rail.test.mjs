@@ -139,11 +139,11 @@ test("直接关闭目标对话，错工作区和失效标签不执行关闭", as
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
+const html = readFileSync(new URL("./panel/index.html", import.meta.url), "utf8");
+const script = readFileSync(new URL("./panel/layout-sync.js", import.meta.url), "utf8")
+  + html.split("<script>")[1].split("</script>")[0];
+
 test("面板事件触发查询，合并突发通知并补查读取期间的事件", async () => {
-  const html = readFileSync(
-    new URL("./panel/index.html", import.meta.url),
-    "utf8",
-  );
   const listeners = new Map(),
     timers = new Map();
   let snapshotInput;
@@ -253,7 +253,6 @@ test("面板事件触发查询，合并突发通知并补查读取期间的事�
       },
     },
   };
-  const script = html.split("<script>")[1].split("</script>")[0];
   let clock;
   const { showOverview, showResponse, bindResponse, syncClock, liveStats } = await runInNewContext(
     script.replace("void init();", "init().then(() => ({ showOverview, showResponse, bindResponse, syncClock, liveStats }));"),
@@ -1563,8 +1562,6 @@ test("观察到的手动切换只保留最近 20 步，回退不产生新的前�
 });
 
 test("贴边按原顺序为上下两组留位，滚回原位解除，窄视口限制堆叠高度", () => {
-  const html = readFileSync(new URL("./panel/index.html", import.meta.url), "utf8");
-  const script = html.split("<script>")[1].split("</script>")[0];
   const ranges = runInNewContext(script.replace("void init();", "edgeRanges;"), {
     document: { querySelector: () => ({ style: { setProperty() {} } }), addEventListener() {} },
     window: { addEventListener() {} },
@@ -1666,8 +1663,6 @@ test("快捷键跳过所有派发对话，包括等待确认和运行中的子�
 });
 
 test("工作区和对话默认留三项，保留选中、运行、未读和待处理项，按原顺序补位", () => {
-  const html = readFileSync(new URL("./panel/index.html", import.meta.url), "utf8");
-  const script = html.split("<script>")[1].split("</script>")[0];
   const compact = runInNewContext(script.replace("void init();",
     "(items, selected) => { active = selected; return compactItems(items); };"), {
     document: { querySelector: () => ({ style: { setProperty() {} } }), addEventListener() {} },
@@ -1689,8 +1684,6 @@ test("工作区和对话默认留三项，保留选中、运行、未读和待�
 });
 
 test("选中的紧凑行滚出上下边界时贴边，滚回或取消选中后归位", () => {
-  const html = readFileSync(new URL("./panel/index.html", import.meta.url), "utf8");
-  const script = html.split("<script>")[1].split("</script>")[0];
   const container = () => ({
     children: [],
     style: { setProperty() {} },

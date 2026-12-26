@@ -878,6 +878,7 @@
 <div id="chat-menu" popover="manual">
   <button data-act="close" autofocus>关闭对话</button>
 </div>
+<script src="./layout-sync.js"></script>
 <script>
   const $ = (s) => document.querySelector(s),
     tree = $("#tree");
@@ -955,12 +956,30 @@
       } else if (x.active) active = x;
     }
   }
-  let saves = Promise.resolve();
-  function submitLayout(operation) {
-    saves = saves.then(async () => {
-      const result = await request("layout", operation);
-      if (!result.ok) alertUser("布局已变更，请刷新");
-    }).catch(() => alertUser("布局操作失败"));
+  const syncLayout = createLayoutSync(temporarilyOpen);
+  function receiveLayout(update) {
+    if (syncLayout.accept(update)) paintLayout();
+  }
+  function paintLayout() {
+    if (busy || drag) {
+      pending = true;
+      return;
+    }
+    syncLayout.apply(projects, bots);
+    render();
+  }
+  async function submitLayout(operation) {
+    const input = syncLayout.enqueue(operation);
+    let result;
+    try {
+      result = await request("layout", input);
+    } catch {
+      if (syncLayout.reject(input.operationId)) paintLayout();
+      alertUser("布局操作失败");
+      return;
+    }
+    receiveLayout(result);
+    if (!result.ok) alertUser("布局已变更，请刷新");
   }
   function submitFold(p, w) {
     if (w) submitLayout({ type: "setWorkspaceFold", projectId: p.key, workspaceId: w.key, folded: w.fold });
@@ -1128,6 +1147,8 @@
       }
       if (beforeNavigation !== navigationVersion) return;
       layoutComplete = data.layoutComplete === true;
+      syncLayout.accept(data.layout, true);
+      syncLayout.apply(data.projects, data.bots);
       projects = data.projects;
       active = null;
       bots = data.bots;
@@ -2137,6 +2158,7 @@
       setOverview(false);
       alertUser("概览偏好读取失败 " + e.message);
     }
+    orca.plugin.on("layoutChanged", receiveLayout);
     orca.plugin.on("revealChat", (target) => {
       navigationVersion++;
       pendingReveal = target;

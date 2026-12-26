@@ -6,7 +6,7 @@ import { createLayout } from "./layout.mjs";
 import { makeReader, register } from "./worker.mjs";
 
 const html = readFileSync(new URL("./panel/index.html", import.meta.url), "utf8");
-const script = html.split("<script>")[1].split("</script>")[0];
+const script = readFileSync(new URL("./panel/layout-sync.js", import.meta.url), "utf8") + html.split("<script>")[1].split("</script>")[0];
 const project = JSON.stringify(["root", "p"]);
 const workspace = key => JSON.stringify([project, key]);
 
@@ -15,13 +15,16 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }]) {
   const saved = initial?.version === 2 ? { layoutV2: initial } : { layout: initial };
   const handlers = {}, activations = [];
   const handle = (name, fn) => (handlers[name] = fn);
-  let click, hostScope, worktrees, snapshots, truncated, active;
-  const dispose = register({
+  const clients = new Set();
+  let hostScope, worktrees, snapshots, truncated, active;
+  const start = () => register({
     storage: {
       get: key => structuredClone(saved[key]),
       set: (key, value) => (saved[key] = structuredClone(value)),
     },
-    panels: { handle, post() {} },
+    panels: { handle, post(name, data) {
+      for (const listener of clients) listener(name, structuredClone(data));
+    } },
     commands: { register: handle },
   }, async (method, input) => {
     if (method === "repo.list") return { repos };
@@ -46,111 +49,125 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }]) {
     }
     throw Error(method);
   }, async () => []);
-  const listeners = {};
-  const element = {
-    classList: { add() {}, remove() {} }, focus() {},
-    cloneNode: () => ({ ...element, setAttribute() {}, remove() {} }),
-    setPointerCapture() {}, hasPointerCapture: () => false,
-    style: { setProperty() {} }, children: [], close() {},
-    querySelector: () => element, closest: () => element,
-    getBoundingClientRect: () => ({ top: 10, height: 20, bottom: 30 }), offsetHeight: 0,
-  };
-  const api = runInNewContext(script.replace("void init();", `
-    render = () => {};
-    showResponse = () => {};
-    setOverview = syncClock = refreshOverview = () => {};
-    let refreshed;
-    const read = refresh;
-    refresh = () => refreshed = read();
+  let dispose = start();
+  function connect() {
+    let click, response;
+    const listeners = {};
+    const channel = {
+      receive: (name, data) => listeners[name]?.(data),
+      request: (name, input) => handlers[name](input),
+    };
+    clients.add((name, data) => channel.receive(name, data));
+    const element = {
+      classList: { add() {}, remove() {} }, focus() {},
+      cloneNode: () => ({ ...element, setAttribute() {}, remove() {} }),
+      setPointerCapture() {}, hasPointerCapture: () => false,
+      style: { setProperty() {} }, children: [], close() {},
+      querySelector: () => element, closest: () => element,
+      getBoundingClientRect: () => ({ top: 10, height: 20, bottom: 30 }), offsetHeight: 0,
+    };
+    const api = runInNewContext(script.replace("void init();", `
+      render = () => {};
+      showResponse = () => {};
+      setOverview = syncClock = refreshOverview = () => {};
+      let refreshed;
+      const read = refresh;
+      refresh = () => refreshed = read();
 
-    ({
-      restore: () => action("restore", projects[0], projects[0].items[0], projects[0].recent[0]),
-      init, refresh, settled: () => refreshed,
-      displayed: () => [bots.fold, projects[0].fold, ...projects[0].items.map(w => [w.key, w.fold])],
-      id: key => key === "bots" ? bots.id : key === "p" ? projects[0].id :
-        projects[0].items.find(w => w.key === key).id,
-      tree, document,
-      order: () => projects.map(p => p.key),
-      projectId: key => projects.find(p => p.key === key).id,
-      flush: () => saves,
-    })
-  `), {
-    clearTimeout, setInterval() {}, innerHeight: 500,
-    document: {
-      body: { ...element, append() {} },
-      querySelector: () => element,
-      addEventListener(name, fn) { if (name === "click") click = fn; },
-    },
-    window: { addEventListener() {}, scrollBy() {} },
-    ResizeObserver: class { observe() {} },
-    orca: {
-      on() {}, host: { call: async () => ({}) },
-      plugin: {
-        on: (name, fn) => (listeners[name] = fn),
-        request: async (name, input) => structuredClone(await handlers[name](input)),
+      ({
+        restore: () => action("restore", projects[0], projects[0].items[0], projects[0].recent[0]),
+        init, refresh, settled: () => refreshed,
+        displayed: () => [bots.fold, projects[0].fold, ...projects[0].items.map(w => [w.key, w.fold])],
+        id: key => key === "bots" ? bots.id : key === "p" ? projects[0].id :
+          projects[0].items.find(w => w.key === key).id,
+        tree, document, chat: () => projects[0].items[0].items[0],
+        order: () => projects.map(p => p.key),
+        projectId: key => projects.find(p => p.key === key).id,
+      })
+    `), {
+      crypto: { getRandomValues: array => crypto.getRandomValues(array) }, clearTimeout, setInterval() {}, innerHeight: 500,
+      document: {
+        body: { ...element, append() {} },
+        querySelector: () => element,
+        addEventListener(name, fn) { if (name === "click") click = fn; },
       },
-    },
-  });
-  return {
-    async show(keys, complete, extra = false, { offline, missingFrame, tabId, read = [] } = {}) {
-      truncated = !complete;
-      hostScope = offline ? { omittedHostIds: ["remote"] } : {};
-      worktrees = keys.map(worktreeId => ({
-        repoId: "p", worktreeId, bot: worktreeId === "bot" ? "Assistant" : null,
-        agents: read.includes(worktreeId) ? [{
-          paneKey: "structured-agent-session-" + worktreeId + ":1", activity: { unread: false },
-        }] : [],
-      }));
-      snapshots = keys.filter(key => key !== missingFrame).map(worktree => ({
-        worktree,
-        tabs: [worktree, ...(extra && worktree === "a" ? ["new"] : [])].map(id => ({
-          id: id === "a" && tabId ? tabId : id, sessionId: id, type: "agent-session",
-          chatStatus: { state: "done", mainAgent: { stateStartedAt: 40 } },
-        })),
-      }));
-      await api.refresh();
-      await api.flush();
-    },
-    init: api.init,
-    seedRecent: row => (saved.recentClosed = [row]),
-    async restore() {
-      await api.restore();
-      await api.settled();
-      await api.flush();
-    },
-    async reveal(target) {
-      listeners.revealChat(target);
-      await api.settled();
-      await api.flush();
-    },
-    dispatch: handlers.layout,
-    async fold(key) {
-      click({ target: { closest: () => ({ dataset: { act: "fold", id: api.id(key) } }) } });
-      await api.flush();
-    },
-    async drag(key, end = false) {
-      const grip = { dataset: { id: api.id(key) }, closest: () => element };
-      const pointer = { pointerId: 1, clientX: 0 };
-      api.tree.onpointerdown({
-        ...pointer, button: 0, isPrimary: true, clientY: 20,
-        target: { closest: () => grip }, preventDefault() {},
-      });
-      api.tree.onpointermove({ ...pointer, clientY: end ? 40 : 0 });
-      api.tree.onpointerup(pointer);
-      await api.flush();
-    },
-    order: () => structuredClone(api.order()),
-    async arrow({ project, workspace }, key) {
-      const id = workspace ? api.id(workspace) : api.projectId(project);
-      const target = { matches: () => true, dataset: { id } };
-      api.document.onkeydown({ target, key, preventDefault() {} });
-      await api.flush();
-    },
-    get layout() { return saved.layoutV2; },
-    get legacy() { return saved.layout; },
-    displayed: () => structuredClone(api.displayed()),
-    next: handlers.nextUnread, activations, dispose,
-  };
+      window: { addEventListener() {}, scrollBy() {} },
+      ResizeObserver: class { observe() {} },
+      orca: {
+        on() {}, host: { call: async () => ({}) },
+        plugin: {
+          on: (name, fn) => (listeners[name] = fn),
+          request: (name, input) => {
+            const request = Promise.resolve(channel.request(name, input)).then(structuredClone);
+            if (name === "layout") response = request;
+            return request;
+          },
+        },
+      },
+    });
+    return {
+      async show(keys, complete, extra = false, { offline, missingFrame, tabId, read = [] } = {}) {
+        truncated = !complete;
+        hostScope = offline ? { omittedHostIds: ["remote"] } : {};
+        worktrees = keys.map(worktreeId => ({
+          repoId: "p", worktreeId, bot: worktreeId === "bot" ? "Assistant" : null,
+          agents: read.includes(worktreeId) ? [{
+            paneKey: "structured-agent-session-" + worktreeId + ":1", activity: { unread: false },
+          }] : [],
+        }));
+        snapshots = keys.filter(key => key !== missingFrame).map(worktree => ({
+          worktree,
+          tabs: [worktree, ...(extra && worktree === "a" ? ["new"] : [])].map(id => ({
+            id: id === "a" && tabId ? tabId : id, sessionId: id, type: "agent-session",
+            chatStatus: { state: "done", mainAgent: { stateStartedAt: 40 } },
+          })),
+        }));
+        await api.refresh();
+        await Promise.allSettled([response]);
+      },
+      chat: api.chat, init: api.init, channel, connect, refresh: api.refresh,
+      async restart() { await dispose(); dispose = start(); },
+      seedRecent: row => (saved.recentClosed = [row]),
+      async restore() {
+        await api.restore();
+        await api.settled();
+        await Promise.allSettled([response]);
+      },
+      async reveal(target) {
+        listeners.revealChat(target);
+        await api.settled();
+        await Promise.allSettled([response]);
+      },
+      dispatch: op => handlers.layout({ operationId: crypto.randomUUID(), ...op }),
+      async fold(key) {
+        click({ target: { closest: () => ({ dataset: { act: "fold", id: api.id(key) } }) } });
+        await Promise.allSettled([response]);
+      },
+      async drag(key, end = false) {
+        const grip = { dataset: { id: api.id(key) }, closest: () => element };
+        const pointer = { pointerId: 1, clientX: 0 };
+        api.tree.onpointerdown({
+          ...pointer, button: 0, isPrimary: true, clientY: 20,
+          target: { closest: () => grip }, preventDefault() {},
+        });
+        api.tree.onpointermove({ ...pointer, clientY: end ? 40 : 0 });
+        api.tree.onpointerup(pointer);
+        await Promise.allSettled([response]);
+      },
+      order: () => structuredClone(api.order()),
+      async arrow({ project, workspace }, key) {
+        const id = workspace ? api.id(workspace) : api.projectId(project);
+        const target = { matches: () => true, dataset: { id } };
+        api.document.onkeydown({ target, key, preventDefault() {} });
+        await Promise.allSettled([response]);
+      },
+      get layout() { return saved.layoutV2; },
+      get legacy() { return saved.layout; },
+      displayed: () => structuredClone(api.displayed()),
+      next: handlers.nextUnread, activations, dispose: () => dispose(),
+    };
+  }
+  return connect();
 }
 
 test("工作区截断且消息时间不可用时，快照保留完整性标记和两项警告", async () => {
@@ -453,4 +470,117 @@ test("跨组移动、失效目标和失效参照不会修改任何项目的顺�
   const result = layout.apply(snapshot());
   assert.deepEqual(result.projects.map(p => p.items.map(w => w.key)), [["a", "b"], ["c"]]);
   await layout.dispose();
+});
+
+test("共享 Worker 的面板立即同步拖动和折叠，重复投递不影响后续选择", async () => {
+  const a = panel(), b = a.connect();
+  await a.show(["a", "b"], true);
+  await a.init();
+  await b.init();
+  const send = a.channel.request;
+  let operation;
+  a.channel.request = (name, input) => {
+    if (name === "layout") operation = input;
+    return send(name, input);
+  };
+  await a.drag("b");
+  assert.deepEqual(b.displayed(), [false, false, ["b", false], ["a", false]]);
+  assert.ok(operation.operationId);
+  await b.arrow({ workspace: "b" }, "ArrowDown");
+  await b.fold("a");
+  const ack = await send("layout", operation);
+  assert.equal(ack.operationId, operation.operationId);
+  assert.ok(ack.revision >= 3);
+  assert.deepEqual(a.displayed(), [false, false, ["a", true], ["b", false]]);
+  await a.refresh();
+  assert.deepEqual(a.displayed(), b.displayed());
+  await a.dispose();
+});
+
+test("远端手动折叠只覆盖对应临时展开，漏通知由快照恢复", async () => {
+  const a = panel(), b = a.connect();
+  await a.show(["a"], true);
+  await a.init();
+  await b.init();
+  await a.fold("a");
+  await a.fold("p");
+  await a.reveal({ project: "p", workspace: "a", tab: "a" });
+  await b.fold("bots");
+  assert.deepEqual(a.displayed(), [true, false, ["a", false]]);
+  assert.deepEqual(b.displayed(), [true, true, ["a", true]]);
+  await b.reveal({ project: "p", workspace: "a", tab: "a" });
+  a.channel.receive = () => {};
+  await b.fold("a");
+  await a.refresh();
+  assert.deepEqual(a.displayed(), [true, false, ["a", true]]);
+  await a.dispose();
+});
+
+test("交错操作时保留乐观移动，延迟确认与旧快照均不回滚新选择", async () => {
+  const a = panel(), b = a.connect();
+  await a.show(["a", "b"], true);
+  await a.init();
+  await b.init();
+  const send = a.channel.request;
+  const stale = await send("snapshot", {});
+  Object.assign(stale.projects[0].items[0].items[0], { state: "run", tokens: 384 });
+  const deliver = Promise.withResolvers(), confirm = Promise.withResolvers();
+  a.channel.request = async (name, input) => {
+    if (name === "snapshot") return stale;
+    await deliver.promise;
+    const result = send(name, input);
+    await confirm.promise;
+    return result;
+  };
+  const moved = a.drag("b");
+  await b.fold("a");
+  assert.deepEqual(a.displayed(), [false, false, ["b", false], ["a", true]]);
+  deliver.resolve();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(a.displayed(), b.displayed());
+  await b.arrow({ workspace: "a" }, "ArrowUp");
+  await a.refresh();
+  assert.deepEqual(a.displayed(), [false, false, ["a", true], ["b", false]]);
+  assert.equal(a.chat().state, "run");
+  assert.equal(a.chat().tokens, 384);
+  confirm.resolve();
+  await moved;
+  assert.deepEqual(a.displayed(), b.displayed());
+  await a.dispose();
+});
+
+test("重启后按新 Worker 的较低修订同步，旧通知不再生效", async () => {
+  const a = panel(), b = a.connect();
+  await a.show(["a"], true);
+  await a.init();
+  await b.init();
+  let late;
+  const receive = a.channel.receive;
+  a.channel.receive = (name, data) => { late = [name, data]; };
+  await b.fold("p");
+  await b.fold("bots");
+  await b.fold("a");
+  await a.refresh();
+  a.channel.receive = receive;
+  await a.restart();
+  await a.refresh();
+  await b.refresh();
+  await b.fold("bots");
+  assert.deepEqual(a.displayed(), [false, true, ["a", true]]);
+  a.channel.receive(...late);
+  assert.deepEqual(a.displayed(), b.displayed());
+  await a.dispose();
+});
+
+test("布局请求失败清除乐观折叠，后续通知仍然生效", async () => {
+  const a = panel(), b = a.connect();
+  await a.show(["a"], true);
+  await a.init();
+  await b.init();
+  a.channel.request = async () => { throw Error("disconnected"); };
+  await a.fold("a");
+  assert.deepEqual(a.displayed(), [false, false, ["a", false]]);
+  await b.fold("p");
+  assert.deepEqual(a.displayed(), [false, true, ["a", false]]);
+  await a.dispose();
 });

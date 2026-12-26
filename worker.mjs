@@ -4,7 +4,7 @@ import { networkReader } from "./network.mjs";
 import { responseMonitor } from "./response.mjs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -432,7 +432,35 @@ export default function activate(orca) {
 
 export function register(orca, call, load, loadTasks) {
   const layout = createLayout(orca.storage, message => orca.log?.(message));
-  orca.panels.handle("layout", layout.dispatch);
+  const workerId = randomUUID();
+  const accepted = new Set(), folds = new Map();
+  let revision = 0, preferences;
+  function sharedLayout(next, operation) {
+    if (operation || JSON.stringify(next) !== JSON.stringify(preferences)) {
+      preferences = next;
+      revision++;
+    }
+    // A repeated explicit fold must also supersede temporary reveals after a missed post.
+    if (operation && operation.type !== "move") {
+      const project = JSON.stringify(["root", operation.projectId]);
+      const token = operation.type === "setBotsFold" ? JSON.stringify(["sections", "bots"])
+        : operation.type === "setProjectFold" ? project : JSON.stringify([project, operation.workspaceId]);
+      folds.set(token, revision);
+    }
+    return { workerId, revision, preferences, folds: Object.fromEntries(folds) };
+  }
+  orca.panels.handle("layout", (operation) => {
+    const operationId = operation?.operationId;
+    if (typeof operationId !== "string" || !operationId.trim()) return { ok: false };
+    if (accepted.has(operationId)) return { ok: true, operationId, ...sharedLayout(preferences) };
+    const result = layout.dispatch(operation);
+    if (!result.ok) return { ok: false, operationId, ...sharedLayout(preferences) };
+    accepted.add(operationId);
+    const ack = { ok: true, operationId, ...sharedLayout(result.preferences, operation) };
+    void Promise.resolve().then(() => orca.panels.post("layoutChanged", ack))
+      .catch(() => orca.log?.("布局通知失败"));
+    return ack;
+  });
   void layout.initialize().catch(() => orca.log?.("布局读取失败"));
   orca.panels.handle("overview", overviewReader(loadUsage, orca.storage));
   const background = orca.storage && backgroundChats(call, orca.storage);
@@ -479,7 +507,10 @@ export function register(orca, call, load, loadTasks) {
     stats = stats.then(complete, complete);
     return { ready: stats };
   });
-  orca.panels.handle("snapshot", async (input) => layout.apply(await (await snapshot(input)).ready));
+  orca.panels.handle("snapshot", async (input) => {
+    const { preferences, ...data } = layout.apply(await (await snapshot(input)).ready);
+    return { ...data, layout: sharedLayout(preferences) };
+  });
 
   // Skip usage, recent-close and response monitoring on the shortcut path.
   const readTabs = makeReader(call, Date.now, null, null, null, null, loadTasks, background, null);

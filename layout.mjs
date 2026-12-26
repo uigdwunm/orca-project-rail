@@ -96,6 +96,7 @@ export function createLayout(storage, warn = () => {}) {
         for (const w of p.items) project.workspaces[w.key] ??= { folded: false };
       }
     });
+    snapshot.preferences = structuredClone(preferences);
     return snapshot;
   }
 
@@ -105,7 +106,7 @@ export function createLayout(storage, warn = () => {}) {
     change(() => {
       ok = op?.type === "move" ? move(preferences, op, visible) : setFold(preferences, op, visible);
     });
-    return { ok };
+    return { ok, preferences: structuredClone(preferences) };
   }
 
   return { initialize, apply, dispatch, dispose: writer.dispose };
