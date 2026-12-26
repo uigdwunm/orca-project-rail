@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { runInNewContext } from "node:vm";
+import { createLayout } from "./layout.mjs";
 import { makeReader, register } from "./worker.mjs";
 
 const html = readFileSync(new URL("./panel/index.html", import.meta.url), "utf8");
@@ -10,10 +11,10 @@ const project = JSON.stringify(["root", "p"]);
 const workspace = key => JSON.stringify([project, key]);
 
 // Exercise the actual panel refresh, fold and reorder paths without a browser.
-function panel(initial = {}) {
+function panel(initial = {}, repos = [{ id: "p", displayName: "P" }]) {
   const saved = { layout: initial }, handlers = {}, activations = [];
   const handle = (name, fn) => (handlers[name] = fn);
-  let click, worktrees, snapshots, truncated, active;
+  let click, worktrees, snapshots, truncated, hostScope, active;
   const dispose = register({
     storage: {
       get: key => structuredClone(saved[key]),
@@ -22,8 +23,8 @@ function panel(initial = {}) {
     panels: { handle, post() {} },
     commands: { register: handle },
   }, async (method, input) => {
-    if (method === "repo.list") return { repos: [{ id: "p", displayName: "P" }] };
-    if (method === "worktree.ps") return { truncated, worktrees };
+    if (method === "repo.list") return { repos };
+    if (method === "worktree.ps") return { truncated, hostScope, worktrees };
     if (method === "session.tabs.listAll") return { snapshots };
     if (method === "agentSession.conversationOutline") return { humanMessagesOnly: true, entries: [] };
     if (method === "ui.get") return { ui: {} };
@@ -39,21 +40,33 @@ function panel(initial = {}) {
     }
     throw Error(method);
   }, async () => []);
+  // A drop above or below every midpoint selects the first or last slot.
+  const row = {
+    classList: { add() {}, remove() {} }, style: {},
+    getBoundingClientRect: () => ({ top: 10, height: 20, bottom: 30 }),
+    cloneNode: () => ({ ...row, setAttribute() {}, remove() {} }),
+  };
   const api = runInNewContext(script.replace("void init();", `
     render = () => {};
     showResponse = () => {};
 
     ({
-      refresh,
+      refresh, tree, document,
+      order: () => projects.map(p => p.key),
+      projectId: key => projects.find(p => p.key === key).id,
       displayed: () => [bots.fold, projects[0].fold, ...projects[0].items.map(w => [w.key, w.fold])],
       id: key => projects[0].items.find(w => w.key === key).id,
-      move: (key, to) => move(projects[0].items, projects[0].items.find(w => w.key === key).id, to),
       flush: () => saves,
     })
   `), {
     clearTimeout,
     document: {
-      querySelector: () => ({ style: { setProperty() {} } }),
+      body: { ...row, append() {} },
+      querySelector: () => ({
+        ...row, style: { setProperty() {} },
+        setPointerCapture() {}, hasPointerCapture: () => false,
+        querySelector: () => ({ ...row, focus() {} }),
+      }),
       addEventListener(name, fn) { if (name === "click") click = fn; },
     },
     window: { addEventListener() {} },
@@ -63,9 +76,15 @@ function panel(initial = {}) {
     },
   });
   return {
-    async show(keys, complete, extra = false) {
-      truncated = !complete;
-      worktrees = keys.map(worktreeId => ({ repoId: "p", worktreeId, agents: [] }));
+    async show(keys, complete, extra = false, read = []) {
+      truncated = complete === false;
+      hostScope = complete === "offline" ? { omittedHostIds: ["remote"] } : undefined;
+      worktrees = keys.map(worktreeId => ({
+        repoId: "p", worktreeId,
+        agents: read.includes(worktreeId) ? [{
+          paneKey: "structured-agent-session-" + worktreeId + ":1", activity: { unread: false },
+        }] : [],
+      }));
       snapshots = keys.map(worktree => ({
         worktree,
         tabs: [worktree, ...(extra && worktree === "a" ? ["new"] : [])].map(id => ({
@@ -80,8 +99,22 @@ function panel(initial = {}) {
       click({ target: { closest: () => ({ dataset: { act: "fold", id: api.id(key) } }) } });
       await api.flush();
     },
-    async move(key, to) {
-      api.move(key, to);
+    async drag(key, end = false) {
+      const grip = { dataset: { id: api.id(key) }, closest: () => row };
+      const pointer = { pointerId: 1, clientX: 0 };
+      api.tree.onpointerdown({
+        ...pointer, button: 0, isPrimary: true, clientY: 20,
+        target: { closest: () => grip }, preventDefault() {},
+      });
+      api.tree.onpointermove({ ...pointer, clientY: end ? 40 : 0 });
+      api.tree.onpointerup(pointer);
+      await api.flush();
+    },
+    order: () => structuredClone(api.order()),
+    async arrow({ project, workspace }, key) {
+      const id = workspace ? api.id(workspace) : api.projectId(project);
+      const target = { matches: () => true, dataset: { id } };
+      api.document.onkeydown({ target, key, preventDefault() {} });
       await api.flush();
     },
     get layout() { return saved.layout; },
@@ -114,7 +147,7 @@ test("截断期间折叠和排序只改变可见项，缺失工作区保留原�
   await p.show(["b", "c"], false);
   assert.equal(p.layout[workspace("a")].fold, true);
   await p.fold("b");
-  await p.move("c", 0);
+  await p.drag("c");
   assert.deepEqual(p.layout[project].order, ["c", "a", "b"]);
   await p.show(["a", "b", "c"], true);
   assert.deepEqual(p.layout[project].order, ["c", "a", "b"]);
@@ -173,11 +206,89 @@ test("缺少项目排序时仍可显示独立的工作区偏好，修改后重�
   await p.show(["a", "b"], true);
   assert.deepEqual(p.displayed(), [false, false, ["b", false], ["a", true]]);
   await p.fold("b");
-  await p.move("a", 0);
+  await p.drag("a");
   await p.dispose();
   const reload = panel(p.layout);
   await reload.show(["b", "a"], true);
   assert.deepEqual(reload.displayed(), [false, false, ["a", true], ["b", true]]);
   await reload.next();
   assert.deepEqual(reload.activations, ["a"]);
+});
+
+test("同名项目按添加顺序显示，键盘排序保留暂时隐藏项目的位置", async () => {
+  const repos = ["c", "a", "b"].map((id, i) => ({ id, addedAt: 3 - i, displayName: "P" }));
+  const initial = panel(undefined, repos);
+  await initial.show([], true);
+  assert.deepEqual(initial.order(), ["b", "a", "c"]);
+  await initial.dispose();
+
+  repos[1].hiddenFromSidebar = true;
+  const filtered = panel(initial.layout, repos);
+  await filtered.show([], true);
+  await filtered.arrow({ project: "b" }, "ArrowDown");
+  assert.deepEqual(filtered.order(), ["c", "b"]);
+  await filtered.dispose();
+
+  repos[1].hiddenFromSidebar = false;
+  const restored = panel(filtered.layout, repos);
+  await restored.show([], true);
+  assert.deepEqual(restored.order(), ["c", "a", "b"]);
+  await restored.dispose();
+});
+
+test("连续截断和主机遗漏期间拖至末尾，重连后按侧栏顺序循环，完整移除后重新追加", async () => {
+  const p = panel();
+  await p.show(["b", "a", "c"], true);
+  await p.fold("a");
+  await p.show(["b"], false);
+  await p.show(["b", "c"], false);
+  await p.show(["b", "c"], "offline");
+  const drop = p.drag("b", true);
+  assert.deepEqual(p.displayed().slice(2), [["c", false], ["b", false]]);
+  await drop;
+  await p.dispose();
+
+  const reload = panel(p.layout);
+  await reload.show(["a", "b", "c"], true);
+  assert.deepEqual(reload.displayed().slice(2), [["c", false], ["a", true], ["b", false]]);
+  for (let i = 0; i < 4; i++) await reload.next();
+  assert.deepEqual(reload.activations, ["c", "a", "b", "c"]);
+  await reload.show(["c", "b"], true);
+  await reload.show(["d", "a", "b", "c"], true);
+  assert.deepEqual(reload.displayed().slice(2), [["c", false], ["b", false], ["d", false], ["a", false]]);
+  await reload.dispose();
+});
+
+test("紧凑列表用方向键移动未读工作区只交换可见位置", async () => {
+  const p = panel();
+  await p.show(["a", "b", "c", "d"], true, false, ["a", "b", "c"]);
+  await p.arrow({ workspace: "d" }, "ArrowUp");
+  assert.deepEqual(p.displayed().slice(2), [["a", false], ["d", false], ["c", false], ["b", false]]);
+  await p.dispose();
+  const reload = panel(p.layout);
+  await reload.show(["a", "b", "c", "d"], true);
+  assert.deepEqual(reload.displayed().slice(2), [["a", false], ["d", false], ["c", false], ["b", false]]);
+  await reload.dispose();
+});
+
+test("跨组移动、失效目标和失效参照不会修改任何项目的顺序", async () => {
+  const layout = createLayout({ get() {}, set() {} });
+  await layout.initialize();
+  const snapshot = () => ({
+    layoutComplete: true, bots: {},
+    projects: [
+      { key: "p", items: [{ key: "a" }, { key: "b" }] },
+      { key: "q", items: [{ key: "c" }] },
+    ],
+  });
+  layout.apply(snapshot());
+  const move = { type: "move", level: "workspace", projectId: "p", id: "b", beforeId: "a", visibleIds: ["a", "b"] };
+  for (const invalid of [
+    { projectId: "q" }, { id: "c", visibleIds: ["a", "c"] },
+    { id: "removed" }, { beforeId: "removed" }, { beforeId: "b" },
+    { visibleIds: ["b", "a", "a"] }, { level: "project" },
+  ]) assert.equal(layout.dispatch({ ...move, ...invalid }).ok, false);
+  const result = layout.apply(snapshot());
+  assert.deepEqual(result.projects.map(p => p.items.map(w => w.key)), [["a", "b"], ["c"]]);
+  await layout.dispose();
 });

@@ -71,9 +71,12 @@ export function createLayout(storage, warn = () => {}) {
     visible = new Map(projects.map(p => [p.key, new Set(p.items.map(w => w.key))]));
     change(() => {
       const complete = layoutComplete === true;
-      preferences.projectOrder = reconcile(preferences.projectOrder, projects, complete);
+      // A full catalog can still contain projects hidden from the sidebar.
+      const hidden = new Set(snapshot.hiddenProjectIds);
+      if (complete) preferences.projectOrder = preferences.projectOrder.filter(id => visible.has(id) || hidden.has(id));
+      preferences.projectOrder = reconcile(preferences.projectOrder, projects, false);
       if (complete) for (const id of Object.keys(preferences.projects))
-        if (!visible.has(id)) delete preferences.projects[id];
+        if (!visible.has(id) && !hidden.has(id)) delete preferences.projects[id];
       for (const p of projects) {
         const project = preferences.projects[p.key] ??= {
           folded: false, workspaceOrder: [], workspaces: Object.create(null),

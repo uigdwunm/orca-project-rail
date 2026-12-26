@@ -119,6 +119,7 @@ function snapshotReader(
     catalog = {
       checked: now(),
       ids: new Set(repos.map((r) => r.id)),
+      hiddenProjectIds: repos.filter(r => r.hidden || r.hiddenFromSidebar).map(r => r.id),
       projects: repos
         .filter((r) => !r.hidden && !r.hiddenFromSidebar)
         .sort((a, b) => a.addedAt - b.addedAt)
@@ -347,6 +348,7 @@ function snapshotReader(
     }
     if (timeWarning) warning = [warning, timeWarning].filter(Boolean).join(" · ");
     const result = { projects, bots, warning, layoutComplete };
+    if (catalog.hiddenProjectIds.length) result.hiddenProjectIds = catalog.hiddenProjectIds;
     async function complete() {
       // Host discovery is display-only. Keep it off the shortcut path.
       if (getHosts && projects.some(p => p.host)) {
