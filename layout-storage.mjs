@@ -1,6 +1,6 @@
-function order(entry) {
-  return Array.isArray(entry?.order)
-    ? [...new Set(entry.order.filter(id => typeof id === "string" && id.trim()))]
+function order(ids) {
+  return Array.isArray(ids)
+    ? [...new Set(ids.filter(id => typeof id === "string" && id.trim()))]
     : [];
 }
 
@@ -16,10 +16,9 @@ function pair(key) {
   return [];
 }
 
-export async function readLayout(storage) {
-  const data = await storage?.get("layout");
+function legacyLayout(data) {
   const projects = Object.create(null);
-  const projectOrder = order(data?.root);
+  const projectOrder = order(data?.root?.order);
   for (const [key, value] of Object.entries(data ?? {})) {
     const [parent, id] = pair(key);
     if (!parent) continue;
@@ -31,7 +30,7 @@ export async function readLayout(storage) {
     if (owner) project.workspaces[id] = { folded: value?.fold === true };
     else {
       project.folded = value?.fold === true;
-      project.workspaceOrder = order(value);
+      project.workspaceOrder = order(value?.order);
     }
   }
   return {
@@ -40,14 +39,49 @@ export async function readLayout(storage) {
   };
 }
 
-export function writeLayout(storage, { projectOrder, projects, bots }) {
-  const data = { root: { order: projectOrder } };
-  data[JSON.stringify(["sections", "bots"])] = { fold: bots.folded };
-  for (const [id, project] of Object.entries(projects)) {
-    const key = JSON.stringify(["root", id]);
-    data[key] = { fold: project.folded, order: project.workspaceOrder };
-    for (const w of Object.keys(project.workspaces))
-      data[JSON.stringify([key, w])] = { fold: project.workspaces[w].folded };
+function record(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function entries(value) {
+  return record(value) ? Object.entries(value).filter(([id]) => id.trim()) : [];
+}
+
+function preferencesV2(data) {
+  const projects = Object.create(null);
+  for (const [id, project] of entries(data.projects)) {
+    const workspaces = Object.create(null);
+    for (const [key, workspace] of entries(project?.workspaces))
+      workspaces[key] = { folded: workspace?.folded === true };
+    projects[id] = {
+      folded: project?.folded === true,
+      workspaceOrder: order(project?.workspaceOrder),
+      workspaces,
+    };
   }
-  return storage?.set("layout", data);
+  return {
+    projects, projectOrder: order(data.projectOrder),
+    bots: { folded: data.bots?.folded === true },
+  };
+}
+
+export async function readLayout(storage) {
+  const data = await storage?.get("layoutV2");
+  if (data?.version === 2 &&
+      (Array.isArray(data.projectOrder) || record(data.projects) || record(data.bots)))
+    return { preferences: preferencesV2(data) };
+  const legacy = await storage?.get("layout");
+  const preferences = legacyLayout(record(legacy) ? legacy : {});
+  // Keep an unreadable original in place. The legacy fallback is session-only.
+  if (data != null) return {
+    preferences,
+    protection: data.version > 2
+      ? "布局版本较新，当前修改仅本次有效"
+      : "布局数据损坏，已保留原件，当前修改仅本次有效",
+  };
+  return { preferences, migrate: record(legacy) };
+}
+
+export function writeLayout(storage, { projectOrder, projects, bots }) {
+  return storage?.set("layoutV2", { version: 2, projectOrder, projects, bots });
 }

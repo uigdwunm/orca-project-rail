@@ -42,17 +42,31 @@ function move(layout, op, visible) {
 }
 
 export function createLayout(storage, warn = () => {}) {
-  let preferences, visible = new Map(), writes = Promise.resolve();
+  let preferences, protection, saveWarning, visible = new Map(), writes = Promise.resolve();
   async function initialize() {
-    preferences = await readLayout(storage);
+    const result = await readLayout(storage);
+    preferences = result.preferences;
+    protection = result.protection;
+    if (result.migrate) save();
   }
 
   function change(update) {
     const before = JSON.stringify(preferences);
     update();
     if (before === JSON.stringify(preferences)) return;
+    save();
+  }
+
+  function save() {
+    if (protection) return;
     const value = structuredClone(preferences);
-    writes = writes.then(() => writeLayout(storage, value)).catch(() => warn("布局保存失败"));
+    writes = writes.then(async () => {
+      await writeLayout(storage, value);
+      saveWarning = undefined;
+    }).catch(() => {
+      saveWarning = "布局修改尚未保存";
+      warn(saveWarning);
+    });
   }
 
   function apply(snapshot, { navigation = false } = {}) {
@@ -67,6 +81,8 @@ export function createLayout(storage, warn = () => {}) {
       for (const w of p.items) w.fold = project?.workspaces[w.key]?.folded === true;
     }
     if (navigation) return snapshot;
+    if (protection || saveWarning)
+      snapshot.warning = [snapshot.warning, protection || saveWarning].filter(Boolean).join(" · ");
 
     visible = new Map(projects.map(p => [p.key, new Set(p.items.map(w => w.key))]));
     change(() => {

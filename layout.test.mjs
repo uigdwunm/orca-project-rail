@@ -10,8 +10,9 @@ const project = JSON.stringify(["root", "p"]);
 const workspace = key => JSON.stringify([project, key]);
 
 // Exercise the actual panel refresh, fold and reorder paths without a browser.
-function panel(initial = {}) {
-  const saved = { layout: initial }, handlers = {}, activations = [];
+function panel(initial) {
+  const saved = initial?.version === 2 ? { layoutV2: initial } : { layout: initial };
+  const handlers = {}, activations = [];
   const handle = (name, fn) => (handlers[name] = fn);
   let click, worktrees, snapshots, truncated, active;
   const dispose = register({
@@ -84,7 +85,8 @@ function panel(initial = {}) {
       api.move(key, to);
       await api.flush();
     },
-    get layout() { return saved.layout; },
+    get layout() { return saved.layoutV2; },
+    get legacy() { return saved.layout; },
     displayed: () => structuredClone(api.displayed()),
     next: handlers.nextUnread, activations, dispose,
   };
@@ -112,14 +114,14 @@ test("截断期间折叠和排序只改变可见项，缺失工作区保留原�
   await p.show(["b", "a", "c"], true);
   await p.fold("a");
   await p.show(["b", "c"], false);
-  assert.equal(p.layout[workspace("a")].fold, true);
+  assert.equal(p.layout.projects.p.workspaces.a.folded, true);
   await p.fold("b");
   await p.move("c", 0);
-  assert.deepEqual(p.layout[project].order, ["c", "a", "b"]);
+  assert.deepEqual(p.layout.projects.p.workspaceOrder, ["c", "a", "b"]);
   await p.show(["a", "b", "c"], true);
-  assert.deepEqual(p.layout[project].order, ["c", "a", "b"]);
-  assert.equal(p.layout[workspace("a")].fold, true);
-  assert.equal(p.layout[workspace("b")].fold, true);
+  assert.deepEqual(p.layout.projects.p.workspaceOrder, ["c", "a", "b"]);
+  assert.equal(p.layout.projects.p.workspaces.a.folded, true);
+  assert.equal(p.layout.projects.p.workspaces.b.folded, true);
 });
 
 test("截断启动后恢复旧对话不展开，新对话仍展开，完整列表移除时清理", async () => {
@@ -129,14 +131,14 @@ test("截断启动后恢复旧对话不展开，新对话仍展开，完整列�
   const reload = panel(p.layout);
   await reload.show(["b"], false);
   await reload.show(["a", "b"], true);
-  assert.equal(reload.layout[workspace("a")].fold, true);
+  assert.equal(reload.layout.projects.p.workspaces.a.folded, true);
   await reload.show(["b"], false);
   await reload.show(["a", "b", "c"], true, true);
-  assert.equal(reload.layout[workspace("a")].fold, false);
-  assert.deepEqual(reload.layout[project].order, ["a", "b", "c"]);
+  assert.equal(reload.layout.projects.p.workspaces.a.folded, false);
+  assert.deepEqual(reload.layout.projects.p.workspaceOrder, ["a", "b", "c"]);
   await reload.show(["b", "c"], true);
-  assert.equal(reload.layout[workspace("a")], undefined);
-  assert.deepEqual(reload.layout[project].order, ["b", "c"]);
+  assert.equal(reload.layout.projects.p.workspaces.a, undefined);
+  assert.deepEqual(reload.layout.projects.p.workspaceOrder, ["b", "c"]);
 });
 
 test("有主机未返回时保护布局，全部返回后允许清理", async () => {
@@ -180,4 +182,27 @@ test("缺少项目排序时仍可显示独立的工作区偏好，修改后重�
   assert.deepEqual(reload.displayed(), [false, false, ["a", true], ["b", true]]);
   await reload.next();
   assert.deepEqual(reload.activations, ["a"]);
+});
+
+test("升级迁移异常旧顺序时保留缺席项、三级偏好和旧键原件", async () => {
+  const legacy = {
+    root: { order: ["offline", "", 1, "p", "offline"] },
+    [project]: { order: ["b", "a", "b", " ", null], fold: true },
+    [workspace("a")]: { fold: true },
+    [JSON.stringify(["sections", "bots"])]: { fold: true },
+  };
+  const p = panel(legacy);
+  await p.show(["b"], false);
+  await p.dispose();
+  assert.deepEqual(p.legacy, legacy);
+  assert.deepEqual(p.layout, {
+    version: 2, projectOrder: ["offline", "p"], bots: { folded: true },
+    projects: { p: {
+      folded: true, workspaceOrder: ["b", "a"],
+      workspaces: { a: { folded: true }, b: { folded: false } },
+    } },
+  });
+  const reload = panel(p.layout);
+  await reload.show(["a", "b"], true);
+  assert.deepEqual(reload.displayed(), [true, true, ["b", false], ["a", true]]);
 });
