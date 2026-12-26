@@ -231,7 +231,10 @@ function snapshotReader(
       (bot ? botProject : p).items.push(group);
       // A missing frame does not confirm that all native tabs closed.
       const tabs = Array.isArray(s?.tabs) ? s.tabs : null;
-      if (!tabs) incompleteWorkspaces.add(w.worktreeId);
+      if (!tabs) {
+        group.tabsMissing = true;
+        incompleteWorkspaces.add(w.worktreeId);
+      }
       const chats = (tabs ?? []).filter(
         (t) => t.type === "agent-session" && t.sessionId,
       );
@@ -261,6 +264,7 @@ function snapshotReader(
         const state = stateOf(status, ack, unread);
         const row = {
           key: t.id,
+          sessionId: t.sessionId,
           name: t.title || a?.conversationName || "新对话",
           active: !!(w.isActive && s?.activeTabId === t.id),
           state,
