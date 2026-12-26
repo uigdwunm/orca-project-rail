@@ -23,7 +23,6 @@ function setup(plugins = [{ pluginKey: "local.project-rail", publisher: "local",
         if (!tabs.some(t => t.id === "native")) tabs.push({ id: "native", type: "agent-session", sessionId: args.chatId, title: "已读",
           chatStatus: { state: "done", mainAgent: { stateStartedAt: 1 } } });
         return { focused: true };
-      case "agentSession.conversationOutline": return { humanMessagesOnly: true, entries: [] };
       case "plugins.list": return plugins;
       case "plugins.open": return {};
       case "ui.get": return { ui: {} };
@@ -33,16 +32,27 @@ function setup(plugins = [{ pluginKey: "local.project-rail", publisher: "local",
   }
   function start(openError) {
     const handlers = {};
-    register({
+    let changed = false;
+    const dispose = register({
       log: message => logs.push(message),
       storage: { get: k => saved[k], set: (k, v) => saved[k] = structuredClone(v) },
-      panels: { handle: (key, fn) => handlers[key] = fn, post: (name, data) => posts.push([name, data]) },
+      panels: { handle: (key, fn) => handlers[key] = fn, post(name, data) {
+        if (name === "botsChanged") changed = true;
+        else posts.push([name, data]);
+      } },
       commands: { register: (key, fn) => handlers[key] = fn },
     }, async (method, args) => {
       if (openError && method === "plugins.open") throw openError;
       return call(method, args);
     }, async () => []);
-    return handlers;
+    // Drive the same poll/event -> notification -> cache-only redraw as the panel.
+    const snapshot = async (input = { poll: true }) => {
+      changed = false;
+      const result = await handlers.snapshot(input);
+      await new Promise(resolve => setImmediate(resolve));
+      return changed ? handlers.snapshot() : result;
+    };
+    return { ...handlers, snapshot, dispose };
   }
   const action = (row, op) => ({ project: "bots", workspace, tab: row.key, op });
   const event = state => ({ events: [{ workspace, state, id: "new" }] });
@@ -61,6 +71,7 @@ test("Bot 后台事件只补新对话，重启保留，选择后与原生标签�
   agents.pop();
   const row = (await h.snapshot(event("done"))).bots.items[0];
   assert.equal(row.unread, true);
+  await h.dispose();
   assert.equal(JSON.stringify(saved).includes("private"), false);
   assert.ok(!calls.includes("bots.chats.open"));
   const again = start();
@@ -70,6 +81,7 @@ test("Bot 后台事件只补新对话，重启保留，选择后与原生标签�
   assert.equal(duplicate, undefined);
   assert.equal(native.key, "native");
   assert.equal((await again.action(action(native, "close"))).ok, true);
+  await again.dispose();
   assert.deepEqual((await start().snapshot()).bots.items, []);
 });
 
@@ -79,11 +91,12 @@ test("恢复显示补漏，关闭后台行不打开或中止任务，迟到的�
   await h.snapshot();
   chats.push(chat("new"));
   const [row] = (await h.snapshot({ resume: true })).bots.items;
-  assert.equal((await h.action(action(row, "close"))).closedSession, "new");
+  assert.equal((await h.action(action(row, "dismiss"))).closedSession, "new");
   const result = (await h.snapshot(event("done"))).bots;
   assert.deepEqual(result.items, []);
   assert.equal(result.recent[0].session, "new");
   assert.ok(!calls.includes("bots.chats.open") && !calls.includes("session.tabs.close"));
+  await h.dispose();
   assert.deepEqual((await start().snapshot()).bots.items, []);
 });
 
@@ -108,7 +121,11 @@ test("校准时接口短暂失败不误关后台对话，其他工作区的事�
     if (reads === 3) throw Error("offline");
     return { chats: reads === 1 ? [] : [{ id: "id", title: "x", lastActivityAt: 10 }] };
   }, { get() {}, set() {} }, () => time);
-  const list = events => reader.list(w, [], events, false, e => warnings.push(e.message));
+  const list = async events => {
+    reader.list(w, [], events, false, () => {}, { poll: !events.length });
+    await new Promise(resolve => setImmediate(resolve));
+    return reader.list(w, [], [], false, e => warnings.push(e.message));
+  };
   await list([]);
   await list([{ workspace: "folder:other", id: "id" }]);
   assert.equal(reads, 1);
@@ -119,6 +136,7 @@ test("校准时接口短暂失败不误关后台对话，其他工作区的事�
   assert.deepEqual(warnings, ["offline"]);
   assert.equal((await list([])).length, 1);
   assert.equal(reads, 4);
+  await reader.dispose();
 });
 
 test("无法确认插件时保留已激活的 Bot 对话，不打开其他面板", async () => {
@@ -140,8 +158,11 @@ test("快捷键已切换 Bot 时，侧栏恢复失败也不触发原生回退", 
   await h.snapshot();
   chats.push(chat("new"));
   await h.snapshot(event("done"));
+  calls.length = 0;
   assert.equal(await h.nextUnread(), "已切换对话");
   assert.ok(calls.includes("plugins.list"));
+  assert.ok(calls.includes("bots.chats.open"));
+  assert.ok(!calls.includes("bots.list") && !calls.includes("bots.chats"));
   assert.equal((await h.snapshot()).bots.items[0].key, "native");
 });
 
@@ -151,7 +172,7 @@ test("最近关闭的 Bot 已恢复时，打开侧栏失败只记录阶段和错
   await h.snapshot();
   chats.push(chat("new"));
   const [row] = (await h.snapshot(event("done"))).bots.items;
-  await h.action(action(row, "close"));
+  await h.action(action(row, "dismiss"));
   const [closed] = (await h.snapshot()).bots.recent;
   const result = await h.action({ ...action(row, "restore"), session: closed.session });
   assert.equal(result.ok, true);
@@ -236,4 +257,40 @@ test("未匹配事件一分钟后失效，后续完成事件立即结束等待",
   assert.equal((await h.snapshot()).bots.items[0].state, "new");
   assert.equal((await h.snapshot(event("waiting"))).bots.items[0].state, "wait");
   assert.equal((await h.snapshot(event("done"))).bots.items[0].state, "new");
+});
+
+for (const refresh of [false, true]) {
+  for (const nativeId of ["agent-session:new", "native"]) {
+    test(`后台移除遇到新开的原生标签时取消（${nativeId}，其他面板刷新 ${refresh}）`, async t => {
+      const { start, chats, chat, frame, action, calls } = setup();
+      const h = start();
+      t.after(h.dispose);
+      await h.snapshot();
+      chats.push(chat("new"));
+      const [row] = (await h.snapshot()).bots.items;
+      const input = action(row, "dismiss");
+      frame.tabs.push({ type: "agent-session", id: nativeId, sessionId: "new", title: "已打开" });
+      if (refresh) await h.snapshot();
+      assert.deepEqual(await h.action(input), { ok: true, canceled: true });
+      assert.ok(!calls.includes("session.tabs.close"));
+      const { bots } = await h.snapshot();
+      assert.deepEqual(bots.items.map(t => t.key), [nativeId]);
+      assert.deepEqual(bots.recent, []);
+    });
+  }
+}
+
+test("后台行不能发起原生关闭，原生行不能被后台移除", async t => {
+  const { start, chats, chat, frame, action, calls } = setup();
+  const h = start();
+  t.after(h.dispose);
+  await h.snapshot();
+  chats.push(chat("new"));
+  const [row] = (await h.snapshot()).bots.items;
+  frame.tabs.push({ type: "agent-session", id: row.key, sessionId: "new" });
+  assert.equal((await h.action(action(row, "close"))).ok, false);
+  const [native] = (await h.snapshot()).bots.items;
+  assert.equal((await h.action(action(native, "dismiss"))).canceled, true);
+  assert.ok(!calls.includes("session.tabs.close"));
+  assert.equal((await h.action(action(native, "close"))).closedSession, "new");
 });

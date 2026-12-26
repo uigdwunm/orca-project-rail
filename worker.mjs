@@ -4,14 +4,14 @@ import { networkReader } from "./network.mjs";
 import { responseMonitor } from "./response.mjs";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { recentHistory } from "./recent.mjs";
 import { overviewReader } from "./overview.mjs";
 import { homedir } from "node:os";
-import { loadUsage, usageTracker, sql } from "./usage.mjs";
+import { loadUsage, sharedUsage, usageTracker, sql } from "./usage.mjs";
 
 const resources = "/Applications/Orca.app/Contents/Resources";
 export function runtime() {
@@ -70,11 +70,6 @@ export async function readDispatches(db = homedir() + "/Library/Application Supp
   return { counts, parents };
 }
 
-export function makeReader(...args) {
-  const snapshot = snapshotReader(...args);
-  return async (options) => (await snapshot(options)).complete();
-}
-
 async function listHosts() {
   const { stdout } = await promisify(execFile)(
     resources + "/bin/orca", ["host", "list", "--json"], { timeout: 2500 },
@@ -101,24 +96,44 @@ function hostNames(hosts) {
   return names;
 }
 
-function snapshotReader(
-  call,
+export function makeReader(call, {
   now = Date.now,
-  storage,
-  loadUsage,
+  usage,
   trackRecent,
   monitor,
   loadTasks,
   background,
   getHosts = listHosts,
-) {
-  const updateUsage = storage && usageTracker(storage, loadUsage);
-  let catalog, names = new Map(), checkedHosts;
+} = {}) {
+  let catalog, names = new Map(), checkedHosts, loadingHosts = false;
+
+  async function refreshHosts() {
+    loadingHosts = true;
+    try {
+      names = hostNames(await getHosts());
+    } catch (error) {
+      console.warn("主机名读取失败，沿用缓存或主机 ID", error.code || error.name);
+    } finally {
+      checkedHosts = now();
+      loadingHosts = false;
+    }
+  }
+
+  let tasks, checkedTasks;
+  async function dispatches(force) {
+    if (!loadTasks) return;
+    const time = now();
+    if (!force && tasks && time >= checkedTasks && time - checkedTasks < 4500) return tasks;
+    tasks = await loadTasks().catch(() => null);
+    checkedTasks = time;
+    return tasks;
+  }
+
   async function loadProjects() {
     const { repos } = await call("repo.list", {});
     catalog = {
       checked: now(),
-      ids: new Set(repos.map((r) => r.id)),
+      checkedIds: new Set(repos.map((r) => r.id)),
       hiddenProjectIds: repos.filter(r => r.hidden || r.hiddenFromSidebar).map(r => r.id),
       projects: repos
         .filter((r) => !r.hidden && !r.hiddenFromSidebar)
@@ -130,66 +145,19 @@ function snapshotReader(
         }),
     };
   }
-  const cache = new Map();
-  async function lastSend(tab, session) {
-    const id = tab.sessionId;
-    const prev = cache.get(id);
-    // Compare a digest only. The prompt can be truncated or repeated.
-    const prompt = session?.prompt;
-    const signature = [
-      typeof prompt === "string"
-        ? createHash("sha256").update(prompt).digest("hex")
-        : "",
-      tab.chatStatus?.state,
-      tab.chatStatus?.mainAgent?.stateStartedAt,
-      session?.stateStartedAt,
-    ].join(":");
-    if (
-      prev?.signature === signature &&
-      now() - prev.checked <
-        (typeof prompt !== "string" && tab.chatStatus?.state === "working"
-          ? 5000
-          : 60000)
-    )
-      return prev.time;
-    const outline = await call("agentSession.conversationOutline", {
-      sessionId: id,
-    });
-    if (!outline.humanMessagesOnly) throw Error("无法区分用户消息");
-    const entry = outline.entries.at(-1);
-    let time = 0;
-    if (entry) {
-      if (entry.itemId === prev?.itemId) time = prev.time;
-      else {
-        const { item } = await call("agentSession.item", {
-          sessionId: id,
-          itemId: entry.itemId,
-        });
-        if (!Number.isFinite(item?.observedAt)) throw Error("消息时间缺失");
-        time = item.observedAt;
-      }
-    }
-    cache.set(id, {
-      signature,
-      checked: now(),
-      itemId: entry?.itemId,
-      time,
-    });
-    return time;
-  }
-  return async function read({ structure = false, events = [], resume = false } = {}) {
-    // worktree.ps also carries active workspace, last prompt and per-pane unread.
+  return async function read({ structure = false, events = [], resume = false, poll = false, navigation = false } = {}) {
+    // worktree.ps also carries active workspace, activity order and per-pane unread.
     const reload = structure || !catalog || now() - catalog.checked >= 60000;
     const [{ worktrees, truncated, hostScope }, { snapshots }, tasks] = await Promise.all([
       call("worktree.ps", {}),
       call("session.tabs.listAll"),
-      loadTasks ? loadTasks().catch(() => null) : undefined,
+      dispatches(navigation || structure || resume),
       reload ? loadProjects() : null,
     ]);
     if (
       !reload &&
       worktrees.some(
-        (w) => !w.isArchived && !w.bot && !catalog.ids.has(w.repoId),
+        (w) => !w.isArchived && !w.bot && !catalog.checkedIds.has(w.repoId),
       )
     )
       await loadProjects();
@@ -198,7 +166,6 @@ function snapshotReader(
     const botProject = { key: bots.key, items: [] };
     const byProject = new Map(projects.map((p) => [p.key, p]));
     const byWorkspace = new Map(snapshots.map((s) => [s.worktree, s]));
-    const sessions = new Map();
     const titles = new Map();
     if (tasks?.parents?.size)
       for (const snapshot of snapshots)
@@ -206,11 +173,8 @@ function snapshotReader(
           if (tab.sessionId) titles.set(tab.sessionId, tab.title);
     let ui;
     const targets = [];
-    const live = new Set(),
-      jobs = [];
     const incompleteWorkspaces = new Set();
     const layoutComplete = !truncated && !hostScope?.omittedHostIds?.length;
-    let timeWarning;
     let warning = truncated ? "工作区列表被截断" : "";
     if (hostScope?.omittedHostIds?.length)
       warning = [warning, "部分主机的工作区未返回"].filter(Boolean).join(" · ");
@@ -220,7 +184,11 @@ function snapshotReader(
       if (w.isArchived) continue;
       const p = byProject.get(w.repoId);
       const bot = typeof w.bot === "string" && w.bot.trim();
-      if (!bot && !p) continue;
+      if (!bot && !p) {
+        // Folder workspaces may have an ID that repo.list never returns.
+        catalog.checkedIds.add(w.repoId);
+        continue;
+      }
       if (p && !p.host && w.hostId && w.hostId !== "local") p.host = w.hostId;
       const s = byWorkspace.get(w.worktreeId);
       const group = {
@@ -240,21 +208,24 @@ function snapshotReader(
         (t) => t.type === "agent-session" && t.sessionId,
       );
       if (background && bot && w.botHome) {
-        const warn = error => {
-          incompleteWorkspaces.add(w.worktreeId);
-          warning = [warning, bot + " 后台对话刷新失败（" + (error.code || "本地记录") + "）"].filter(Boolean).join(" · ");
+        const warn = (readError, saveWarning) => {
+          if (readError) incompleteWorkspaces.add(w.worktreeId);
+          warning = [
+            warning,
+            readError && bot + " 后台对话刷新失败（" + (readError.code || "本地记录") + "）",
+            saveWarning && bot + " · " + saveWarning,
+          ].filter(Boolean).join(" · ");
         };
         try {
-          chats.push(...await background.list(w, chats, events, resume, warn));
+          chats.push(...await background.list(w, chats, events, resume, warn, { navigation, poll }));
         } catch (error) {
           warn(error);
         }
       }
       for (const t of chats) {
-        const a = w.agents.find((a) =>
-          a.paneKey?.startsWith(
-            "structured-agent-session-" + t.sessionId + ":",
-          ),
+        // Background rows already carry the matched agent or the event fallback.
+        const a = t.background ? t.chatStatus : w.agents.find((a) =>
+          a.paneKey?.startsWith("structured-agent-session-" + t.sessionId + ":"),
         );
         const status = t.chatStatus ?? a;
         const parent = tasks?.parents?.get(t.sessionId);
@@ -263,6 +234,7 @@ function snapshotReader(
           ui ??= (await call("ui.get")).ui;
         const ack = ui?.acknowledgedAgentsByPaneKey?.[a?.paneKey];
         const state = stateOf(status, ack, unread);
+        const sortAt = t.background ? t.time : a?.activity?.sortAt;
         const row = {
           key: t.id,
           sessionId: t.sessionId,
@@ -277,7 +249,7 @@ function snapshotReader(
           unread: state === "new" || (state === "monitoring" &&
             (unread ?? (status.mainAgent?.state === "done" &&
               status.mainAgent.stateStartedAt > (ack ?? 0)))),
-          time: 0,
+          time: Number.isFinite(sortAt) && sortAt > 0 ? sortAt : 0,
         };
         // Keep response timing tied to the main turn, even while workers continue.
         const count = tasks?.counts.get(t.sessionId);
@@ -296,46 +268,25 @@ function snapshotReader(
           targets.push({
             row,
             session: t.sessionId,
+            toolName: a?.toolName,
             state: ["read", "new"].includes(state) ? "done" : state,
             started: status?.mainAgent?.stateStartedAt ??
               status?.stateStartedAt ?? 0,
           });
-        sessions.set(row, t.sessionId);
-        if (t.background) {
-          row.backgroundSession = t.sessionId;
-          row.time = t.time;
-          continue;
-        }
-        if (!bot && chats.length === 1) continue;
-        live.add(t.sessionId);
-        jobs.push(async () => {
-          if (bot && bots.items.length === 1) return;
-          try {
-            row.time = await lastSend(t, a);
-          } catch (error) {
-            row.time = cache.get(t.sessionId)?.time || 0;
-            timeWarning ??=
-              "部分发送时间不可用，沿用最近记录或标签顺序（" +
-              (error.code || "缺少消息") +
-              "）";
-          }
-        });
+        if (t.background) row.backgroundSession = t.sessionId;
       }
     }
-    for (const key of cache.keys()) if (!live.has(key)) cache.delete(key);
-    await Promise.all(
-      Array.from({ length: 3 }, async () => {
-        while (jobs.length) await jobs.shift()();
-      }),
-    );
+    // Stable sort preserves source order for ties and missing activity.
+    const byActivity = (a, b) => b.time - a.time;
     for (const p of projects)
-      for (const w of p.items) w.items.sort((a, b) => b.time - a.time);
-    bots.items.sort((a, b) => b.time - a.time);
-    if (trackRecent) {
+      for (const w of p.items) w.items.sort(byActivity);
+    bots.items.sort(byActivity);
+    if (trackRecent && !navigation) {
       try {
-        await trackRecent([...projects, botProject], sessions, {
+        const recentWarning = trackRecent([...projects, botProject], {
           incompleteWorkspaces, layoutComplete,
         });
+        if (recentWarning) warning = [warning, recentWarning].filter(Boolean).join(" · ");
         const names = new Map(botProject.items.map((w) => [w.key, w.name]));
         bots.recent = botProject.recent.map((r) => ({
           ...r,
@@ -350,37 +301,23 @@ function snapshotReader(
           .join(" · ");
       }
     }
-    if (timeWarning) warning = [warning, timeWarning].filter(Boolean).join(" · ");
     const result = { projects, bots, warning, layoutComplete };
     if (catalog.hiddenProjectIds.length) result.hiddenProjectIds = catalog.hiddenProjectIds;
-    async function complete() {
-      // Host discovery is display-only. Keep it off the shortcut path.
-      if (getHosts && projects.some(p => p.host)) {
-        if (checkedHosts == null || now() - checkedHosts >= 60000) {
-          checkedHosts = now();
-          try {
-            names = hostNames(await getHosts());
-          } catch (error) {
-            console.warn("主机名读取失败，沿用缓存或主机 ID", error.code || error.name);
-          }
-        }
-        for (const p of projects)
-          if (p.host) p.host = names.get(p.host) || p.host;
-      }
-      if (updateUsage)
-        result.warning = [warning, await updateUsage(projects, sessions, bots)]
-          .filter(Boolean)
-          .join(" · ");
-      if (monitor) {
-        try {
-          result.response = await monitor(targets, now());
-        } catch {
-          result.response = { status: "—", hint: "对话关联数据暂不可用" };
-        }
-      }
-      return result;
+    if (navigation) return result;
+    if (getHosts && projects.some(p => p.host)) {
+      if (!loadingHosts && (checkedHosts == null || now() - checkedHosts >= 60000))
+        void refreshHosts();
+      for (const p of projects)
+        if (p.host) p.host = names.get(p.host) || p.host;
     }
-    return { result, complete };
+    if (usage)
+      result.warning = [warning, usage.apply(projects, bots)].filter(Boolean).join(" · ");
+    if (monitor) {
+      const time = now();
+      void monitor.refresh(targets, time);
+      result.response = monitor.apply(targets, time);
+    }
+    return result;
   };
 }
 
@@ -405,6 +342,19 @@ function navigationRows({ projects, bots }) {
   return rows;
 }
 
+function nextTarget(rows, index) {
+  // Start after the active row so exact ties follow the sidebar cyclically.
+  let best;
+  for (let offset = 1; offset <= rows.length; offset++) {
+    const row = rows[(index + offset) % rows.length];
+    if (row.active || !row.priority) continue;
+    if (!best || row.priority < best.priority ||
+        (row.priority === best.priority && row.started < best.started))
+      best = row;
+  }
+  return best;
+}
+
 // Orca loads installed workers from plugins/<pluginKey>/<contentHash>/.
 // The worker API does not expose its own key. Never pick by list order.
 export function railPluginKey(plugins, directory = import.meta.dirname) {
@@ -421,27 +371,27 @@ export function railPluginKey(plugins, directory = import.meta.dirname) {
   return matches[0].pluginKey;
 }
 
-let disposeLayout;
+let disposeWorker;
 export function deactivate() {
-  return disposeLayout?.();
+  return disposeWorker?.();
 }
 
 export default function activate(orca) {
-  disposeLayout = register(orca, runtime(), undefined, readDispatches);
+  disposeWorker = register(orca, runtime(), loadUsage, readDispatches);
 }
 
 export function register(orca, call, load, loadTasks) {
-  function reportLayoutFailure(error) {
+  function reportStorageFailure(error) {
     const type = error.cause instanceof TypeError ? "TypeError"
       : error.cause instanceof RangeError ? "RangeError" : "Error";
     orca.log?.(error.message + "（" + type + "）");
   }
-  const layout = createLayout(orca.storage, (_, error) => reportLayoutFailure(error));
+  const layout = createLayout(orca.storage, (_, error) => reportStorageFailure(error));
   const workerId = randomUUID();
   const accepted = new Set(), folds = new Map();
   let revision = 0, preferences;
   function sharedLayout(next, operation) {
-    if (operation || JSON.stringify(next) !== JSON.stringify(preferences)) {
+    if (operation || next !== preferences) {
       preferences = next;
       revision++;
     }
@@ -463,22 +413,25 @@ export function register(orca, call, load, loadTasks) {
     accepted.add(operationId);
     const ack = { ok: true, operationId, ...sharedLayout(result.preferences, operation) };
     void Promise.resolve().then(() => orca.panels.post("layoutChanged", ack))
-      .catch(cause => reportLayoutFailure(new Error("布局通知失败", { cause })));
+      .catch(cause => reportStorageFailure(new Error("布局通知失败", { cause })));
     return ack;
   });
-  void layout.initialize().catch(cause => reportLayoutFailure(new Error("布局读取失败", { cause })));
-  orca.panels.handle("overview", overviewReader(loadUsage, orca.storage));
-  const background = orca.storage && backgroundChats(call, orca.storage);
-  const read = snapshotReader(
-    call,
-    Date.now,
-    orca.storage,
-    load,
-    orca.storage && recentHistory(orca.storage),
-    responseMonitor(),
+  void layout.initialize().catch(cause => reportStorageFailure(new Error("布局读取失败", { cause })));
+  const sample = sharedUsage(load);
+  const usage = load && usageTracker(sample);
+  orca.panels.handle("overview", overviewReader(sample));
+  const background = orca.storage && backgroundChats(call, orca.storage, Date.now, () => {
+    void Promise.resolve().then(() => orca.panels.post("botsChanged"))
+      .catch(cause => reportStorageFailure(new Error("Bot 更新通知失败", { cause })));
+  }, (_, error) => reportStorageFailure(error));
+  const recent = orca.storage && recentHistory(orca.storage, (_, error) => reportStorageFailure(error));
+  const read = makeReader(call, {
+    usage,
+    trackRecent: recent,
+    monitor: responseMonitor(),
     loadTasks,
     background,
-  );
+  });
   let last;
   const network = networkReader();
   orca.panels.handle("network", () => network(last?.response?.probeSince));
@@ -499,30 +452,26 @@ export function register(orca, call, load, loadTasks) {
     if (history.length > 20) history.shift();
     current = id;
   }
-  // Serialize statistics separately. They mutate their own snapshot, never history.
-  let stats = Promise.resolve();
-  const snapshot = serial(async (input) => {
-    const { result, complete } = await read({
+  orca.panels.handle("snapshot", serial(async (input) => {
+    const result = await read({
       structure: input?.structure === true,
       events: Array.isArray(input?.events) ? input.events : [],
       resume: input?.resume === true,
+      poll: input?.poll === true,
     });
+    // Apply only known totals to this snapshot. New samples appear on the next refresh.
+    void usage?.refresh();
     last = result;
     visit(navigationRows(result).find((row) => row.active)?.id);
-    stats = stats.then(complete, complete);
-    return { ready: stats };
-  });
-  orca.panels.handle("snapshot", async (input) => {
-    const { preferences, ...data } = layout.apply(await (await snapshot(input)).ready);
+    const { preferences, ...data } = layout.apply(result);
     return { ...data, layout: sharedLayout(preferences) };
-  });
+  }));
 
-  // Skip usage, recent-close and response monitoring on the shortcut path.
-  const readTabs = makeReader(call, Date.now, null, null, null, null, loadTasks, background, null);
   async function navigate(back, stopped) {
     let reason = stopped();
     if (reason) return reason;
-    const snapshot = layout.apply(await readTabs({ structure: true }), { navigation: true });
+    const data = await read({ structure: true, navigation: true });
+    const snapshot = layout.apply(data, { navigation: true });
     reason = stopped();
     if (reason) return reason;
     const rows = navigationRows(snapshot);
@@ -537,18 +486,14 @@ export function register(orca, call, load, loadTasks) {
         target = rows.find((row) => row.id === id && !row.active);
       }
     } else {
-      // Equal timestamps keep the sidebar order starting after the current chat.
-      const candidates = rows.slice(index + 1).concat(rows.slice(0, Math.max(index, 0)));
-      target = candidates
-        .filter((row) => row.priority > 0)
-        .sort((a, b) => a.priority - b.priority || a.started - b.started)[0];
+      target = nextTarget(rows, index);
     }
     if (!target) return back ? "没有可返回的对话" : "没有可切换的对话";
-    const result = await action({ op: "select", ...target }, snapshot, stopped);
+    const { project, workspace } = target;
+    const result = await action({ op: "select", project, workspace, tab: target.tab }, snapshot, stopped);
     reason = stopped();
     if (reason) return reason;
     if (!result.ok) throw Error(result.error);
-    const { project, workspace } = target;
     const { tab } = result;
     const id = navigationId(workspace, tab);
     if (back) {
@@ -597,7 +542,7 @@ export function register(orca, call, load, loadTasks) {
       visit(navigationId(input.workspace, result.tab));
     return result;
   }));
-  return layout.dispose;
+  return () => Promise.all([layout.dispose(), recent?.dispose(), background?.dispose()]);
 
   async function action(input, snapshot = last, stopped) {
     function request(method, params) {
@@ -608,9 +553,9 @@ export function register(orca, call, load, loadTasks) {
     try {
       const { op, project, workspace, session } = input;
       let tab = input.tab;
-      if (!["open", "select", "close", "restore"].includes(op))
+      if (!["open", "select", "close", "dismiss", "restore"].includes(op))
         throw Error("未知操作");
-      if (!snapshot) snapshot = last = (await read()).result;
+      if (!snapshot) snapshot = last = await read();
       const botChat = project === snapshot.bots.key;
       const p = botChat
         ? snapshot.bots
@@ -618,6 +563,18 @@ export function register(orca, call, load, loadTasks) {
       if (!p) throw Error("项目已变更，请刷新");
       if (typeof workspace !== "string") throw Error("工作区已变更，请刷新");
       const botFolder = botChat && workspace.startsWith("folder:");
+      const botRow = botChat && p.items.find(t => t.workspace === workspace && t.key === tab);
+      if (op === "dismiss") {
+        // A background dismissal must never escalate to closing a native tab.
+        if (!botFolder) throw Error("仅可移除后台 Bot 对话");
+        const id = botRow?.backgroundSession;
+        if (!id) return { ok: true, canceled: true };
+        const frame = (await request("session.tabs.listAll")).snapshots.find(s => s.worktree === workspace);
+        if (frame?.tabs?.some(t => t.type === "agent-session" && t.sessionId === id))
+          return { ok: true, canceled: true };
+        background.dismiss(workspace, id);
+        return { ok: true, closedSession: id };
+      }
       if (op === "restore") {
         const record = p.recent?.find(
           (r) => r.workspace === workspace && r.session === session,
@@ -659,10 +616,7 @@ export function register(orca, call, load, loadTasks) {
           if (!tab) throw Error("未能确认恢复，请检查原工作区");
         }
       } else if (botChat) {
-        if (
-          op === "open" ||
-          !p.items.some((t) => t.workspace === workspace && t.key === tab)
-        )
+        if (op === "open" || !botRow || (op === "close" && botRow.backgroundSession))
           throw Error("Bot 对话已变更，请刷新");
       } else {
         const w = p.items.find((x) => x.key === workspace);
@@ -672,25 +626,17 @@ export function register(orca, call, load, loadTasks) {
       }
       const worktree = "id:" + workspace;
       let target;
-      if (op === "close" || op === "select") {
+      if (op === "select" && botFolder && botRow.backgroundSession) {
+        target = { sessionId: botRow.backgroundSession };
+      } else if (op === "close" || op === "select") {
         const frame = (await request("session.tabs.listAll")).snapshots.find(
           (x) => x.worktree === workspace,
         );
         target = frame?.tabs.find(
           (x) => x.id === tab && x.type === "agent-session",
         );
-        const id = botFolder && p.items.find(
-          row => row.key === tab && row.workspace === workspace,
-        )?.backgroundSession;
-        if (!target && id) {
-          target = frame?.tabs.find(x => x.type === "agent-session" && x.sessionId === id);
-          if (target) tab = target.id;
-          else if (op === "close") {
-            await background.dismiss(workspace, id);
-            return { ok: true, closedSession: id };
-          } else target = { sessionId: id };
-        }
-        if (!target?.sessionId) throw Error("标签页已不存在");
+        if (!target?.sessionId || (botChat && target.sessionId !== botRow.sessionId))
+          throw Error("标签页已不存在或已变更");
         if (op === "close") {
           let r;
           try {
@@ -745,13 +691,15 @@ export function register(orca, call, load, loadTasks) {
       }
       if (op === "select" || op === "restore") {
         if (botFolder) {
-          const { bots } = await request("bots.list", {});
-          const owner = bots.find(
-            (b) => "folder:" + b.folderWorkspaceId === workspace,
-          );
-          if (!owner) throw Error("Bot 工作区已变更，请刷新");
+          let botId = background?.owner(workspace);
+          if (!botId) {
+            // A native Bot tab can be selected before discovery has run.
+            const { bots } = await request("bots.list", {});
+            botId = bots.find(b => "folder:" + b.folderWorkspaceId === workspace)?.id;
+          }
+          if (!botId) throw Error("Bot 工作区已变更，请刷新");
           const result = await request("bots.chats.open", {
-            bot: owner.id,
+            bot: botId,
             chatId: op === "restore" ? session : target.sessionId,
             focus: true,
           });

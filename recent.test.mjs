@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { makeReader } from "./worker.mjs";
+import { makeReader, register } from "./worker.mjs";
 import { recentHistory } from "./recent.mjs";
 
 function historyFixture({ bot = false, saved = [], background } = {}) {
@@ -24,8 +24,8 @@ function historyFixture({ bot = false, saved = [], background } = {}) {
     if (method === "worktree.ps") return inventory;
     if (method === "session.tabs.listAll") return frames;
     throw Error(method);
-  }, Date.now, null, null, history, null, null, background);
-  return { read, a, b, frames, writes, inventory };
+  }, { trackRecent: history, background });
+  return { read, a, b, frames, writes, inventory, dispose: history.dispose };
 }
 
 test("连续缺失标签快照再恢复，不写入误关记录，也不挤掉第 30 条历史", async () => {
@@ -41,7 +41,7 @@ test("连续缺失标签快照再恢复，不写入误关记录，也不挤掉�
 });
 
 test("缺失期间其他工作区照常记录，恢复后空列表只关闭一次", async () => {
-  const { read, frames, a, b, writes } = historyFixture();
+  const { read, frames, a, b, writes, dispose } = historyFixture();
   const recent = async () => (await read()).projects[0].recent.map(r => r.session);
   await recent();
   frames.snapshots = [b];
@@ -51,7 +51,8 @@ test("缺失期间其他工作区照常记录，恢复后空列表只关闭一�
   frames.snapshots = [a, b];
   assert.deepEqual(await recent(), ["a", "b"]);
   assert.deepEqual(await recent(), ["a", "b"]);
-  assert.equal(writes.length, 2);
+  await dispose();
+  assert.deepEqual(writes.map(rows => rows.map(r => r.session)), [["a", "b"]]);
 });
 
 test("Bot 标签缺失时仍能列出后台对话，恢复后仅记录实际关闭的原生标签", async () => {
@@ -99,4 +100,161 @@ test("工作区清单截断期间仍记录可见项，清单恢复后继续比�
   inventory.truncated = false;
   a.tabs = [];
   assert.deepEqual((await read()).projects[0].recent.map(r => r.session), ["a", "b"]);
+});
+
+function navigation(storage) {
+  const handlers = {};
+  const handle = (name, fn) => handlers[name] = fn;
+  const frame = {
+    worktree: "a", activeTabId: "first",
+    tabs: ["first", "next", "closing"].map(id => ({
+      id, sessionId: id, title: id, type: "agent-session",
+      chatStatus: { state: id === "next" ? "waiting" : "idle" },
+    })),
+  };
+  const dispose = register({
+    storage, panels: { handle, post() {} }, commands: { register: handle },
+  }, async (method, params) => {
+    if (method === "repo.list") return { repos: [{ id: "p" }] };
+    if (method === "worktree.ps")
+      return { worktrees: [{ repoId: "p", worktreeId: "a", agents: [], isActive: true }] };
+    if (method === "session.tabs.listAll") return { snapshots: [frame] };
+    if (method === "session.tabs.activate") {
+      frame.activeTabId = params.tabId;
+      return {};
+    }
+    throw Error(method);
+  }, async () => []);
+  return { handlers, frame, dispose };
+}
+
+const savedRow = session => ({ project: "p", workspace: "a", session, name: session, closedAt: 1 });
+const recentIds = snapshot => snapshot.projects[0].recent.map(r => r.session);
+
+test("旧历史读取挂起时可导航、关闭和重开，恢复后去重并保留最近 30 条", { timeout: 3000 }, async () => {
+  const gate = Promise.withResolvers(), writes = [];
+  const { handlers, frame, dispose } = navigation({
+    get: key => key === "recentClosed" ? gate.promise : undefined,
+    set: (key, rows) => { if (key === "recentClosed") writes.push(rows); },
+  });
+  const initial = handlers.snapshot();
+  try {
+    assert.equal(await handlers.nextUnread(), "已切换对话");
+    assert.deepEqual(recentIds(await initial), []);
+    assert.equal((await handlers.action({
+      op: "select", project: "p", workspace: "a", tab: "first",
+    })).ok, true);
+    const closed = frame.tabs.pop();
+    assert.deepEqual(recentIds(await handlers.snapshot()), ["closing"]);
+    frame.tabs.push(closed);
+    assert.deepEqual(recentIds(await handlers.snapshot()), []);
+    frame.tabs.pop();
+    assert.deepEqual(recentIds(await handlers.snapshot()), ["closing"]);
+    assert.equal(writes.length, 0);
+  } finally {
+    gate.resolve(["first", "closing", ...Array.from({ length: 30 }, (_, i) => "old" + i)].map(savedRow));
+  }
+  const expected = ["closing", ...Array.from({ length: 29 }, (_, i) => "old" + i)];
+  assert.deepEqual(recentIds(await handlers.snapshot()), expected);
+  await dispose();
+  assert.deepEqual(writes.map(rows => rows.map(r => r.session)), [expected]);
+  assert.ok(writes[0][0].closedAt > 1);
+});
+
+test("历史慢写不占导航队列，在途重开后按顺序保存最新历史", { timeout: 4000 }, async () => {
+  const started = Promise.withResolvers(), release = Promise.withResolvers(), writes = [];
+  const { handlers, frame, dispose } = navigation({
+    get() {},
+    async set(key, rows) {
+      if (key !== "recentClosed") return;
+      writes.push(rows.map(r => r.session));
+      started.resolve();
+      await release.promise;
+    },
+  });
+  await handlers.snapshot();
+  const closed = frame.tabs.pop();
+  const refresh = handlers.snapshot();
+  try {
+    await started.promise;
+    assert.equal(await handlers.nextUnread(), "已切换对话");
+    assert.deepEqual(recentIds(await refresh), ["closing"]);
+    frame.tabs.push(closed);
+    assert.deepEqual(recentIds(await handlers.snapshot()), []);
+    assert.deepEqual(writes, [["closing"]]);
+  } finally {
+    release.resolve();
+    await dispose();
+  }
+  assert.deepEqual(writes, [["closing"], []]);
+});
+
+test("读取超时后保留本次关闭，损坏记录不被覆盖，迟到结果不能回滚历史", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100000 });
+  const gate = Promise.withResolvers(), saved = [], warnings = [];
+  let attempts = 0;
+  const track = recentHistory({
+    get() {
+      attempts++;
+      if (attempts === 1) return gate.promise;
+      if (attempts === 2) return [{ session: "malformed" }];
+      return [savedRow("first"), savedRow("old")];
+    },
+    set: (_, value) => saved.push(value.map(row => row.session)),
+  }, message => warnings.push(message));
+  const tab = { name: "关闭", sessionId: "first" }, workspace = { key: "a", items: [tab] };
+  const project = { key: "p", items: [workspace] };
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  const observe = () => track([project]);
+  observe();
+  workspace.items = [];
+  observe();
+  await tick(10000);
+  await tick(1000);
+  assert.match(observe(), /读取失败/);
+  assert.deepEqual(project.recent.map(r => r.session), ["first"]);
+  assert.deepEqual(saved, []);
+  assert.equal(warnings.length, 1);
+  await tick(3000);
+  gate.resolve([savedRow("late")]);
+  await tick(300);
+  assert.equal(observe(), undefined);
+  assert.deepEqual(project.recent.map(r => r.session), ["first", "old"]);
+  assert.deepEqual(saved, [["first", "old"]]);
+  await track.dispose();
+});
+
+test("历史写入连续失败仅提示一次，重试合并期间的关闭并在成功后清除提示", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 100000 });
+  const warnings = [], attempts = [];
+  const track = recentHistory({
+    get: () => [],
+    set: (_, rows) => {
+      attempts.push(rows.map(r => r.session));
+      if (attempts.length < 3) throw Error("offline");
+    },
+  }, message => warnings.push(message));
+  const tabs = ["a", "b"].map(name => ({ name, sessionId: name }));
+  const project = { key: "p", items: [{ key: "a", items: tabs }] };
+  const observe = () => track([project]);
+  const tick = async ms => {
+    t.mock.timers.tick(ms);
+    await new Promise(resolve => setImmediate(resolve));
+  };
+  await tick(0);
+  observe();
+  tabs.pop();
+  observe();
+  await tick(300);
+  await tick(1000);
+  tabs.pop();
+  assert.match(observe(), /尚未保存/);
+  assert.equal(warnings.length, 1);
+  await tick(3000);
+  assert.equal(observe(), undefined);
+  assert.deepEqual(attempts, [["b"], ["b"], ["a", "b"]]);
+  await track.dispose();
 });

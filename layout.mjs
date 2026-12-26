@@ -1,4 +1,5 @@
-import { readLayout, createLayoutWriter, retryDelay } from "./layout-storage.mjs";
+import { readLayout, createLayoutWriter } from "./layout-storage.mjs";
+import { retryDelay } from "./storage-writer.mjs";
 
 function order(items, keys) {
   if (!keys) return;
@@ -105,6 +106,7 @@ function move(layout, op, visible) {
 export function createLayout(storage, warn = () => {}) {
   const writer = createLayoutWriter(storage, warn);
   let preferences = { projects: Object.create(null), projectOrder: [], bots: { folded: false } };
+  let encoded = JSON.stringify(preferences), published;
   let protection, visible = new Map();
   let pending = { groups: new Map(), operations: [] };
   let failures = 0, timer, disposed = false, initialRead;
@@ -138,6 +140,8 @@ export function createLayout(storage, warn = () => {}) {
     if (disposed || attempt !== failures) return;
     clearTimeout(timer);
     preferences = result.preferences;
+    encoded = JSON.stringify(preferences);
+    published = undefined;
     protection = result.protection;
     const { operations, groups, retained } = pending;
     pending = undefined;
@@ -152,10 +156,17 @@ export function createLayout(storage, warn = () => {}) {
   }
 
   function change(update) {
-    const before = JSON.stringify(preferences);
     update();
-    if (before === JSON.stringify(preferences)) return;
+    const next = JSON.stringify(preferences);
+    if (encoded === next) return;
+    encoded = next;
+    published = undefined;
     save();
+  }
+
+  // Shared by snapshots and acknowledgements until preferences change.
+  function publish() {
+    return published ??= structuredClone(preferences);
   }
 
   function save() {
@@ -181,7 +192,7 @@ export function createLayout(storage, warn = () => {}) {
     if (navigation) return snapshot;
     if (protection || writer.warning)
       snapshot.warning = [snapshot.warning, protection || writer.warning].filter(Boolean).join(" · ");
-    snapshot.preferences = structuredClone(preferences);
+    snapshot.preferences = publish();
     return snapshot;
   }
 
@@ -191,7 +202,7 @@ export function createLayout(storage, warn = () => {}) {
       ok = op?.type === "move" ? move(preferences, op, visible) : setFold(preferences, op, visible);
     });
     if (ok && pending) pending.operations.push(structuredClone(op));
-    return { ok, preferences: structuredClone(preferences) };
+    return { ok, preferences: publish() };
   }
 
   function dispose() {

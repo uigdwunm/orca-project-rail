@@ -122,19 +122,14 @@ export function dshReader(query, root = homedir() + "/.dsh/sessions") {
       result = { rows: [], missing: 0 };
     }
     next = Math.min(now + 30000, new Date(now).setHours(24, 0, 0, 0));
-    let source = "dsh-db";
     try {
       const links = await query();
       const owners = new Map(links.map((r) => [r.id, r]));
       if (!owners.size) return { rows: [], missing: 0 };
-      source = "dsh-log";
       const files = await discover(root, headers);
       const rows = [];
       let missing = 0;
       for (const id of owners.keys()) if (!files.has(id)) missing++;
-      let failure = missing
-        ? { source, error: { code: "MISSING_HEADER" } }
-        : undefined;
       for (const { id, path } of files.values()) {
         let ancestor = id;
         const seen = new Set();
@@ -148,8 +143,7 @@ export function dshReader(query, root = homedir() + "/.dsh/sessions") {
         try {
           state = await sample(path, state, day);
           cache.set(path, state);
-        } catch (error) {
-          failure ??= { source, error };
+        } catch {
           missing++;
         }
         if (state)
@@ -164,13 +158,9 @@ export function dshReader(query, root = homedir() + "/.dsh/sessions") {
             today: state.today,
           });
       }
-      return { rows, missing, failure };
-    } catch (error) {
-      return {
-        ...result,
-        failure: { source, error },
-        missing: Math.max(1, result.missing),
-      };
+      return { rows, missing };
+    } catch {
+      return { ...result, missing: Math.max(1, result.missing) };
     }
   }
   return (now = Date.now()) => {

@@ -3,6 +3,11 @@ import assert from "node:assert/strict";
 import { stateOf, makeReader, register, railPluginKey } from "./worker.mjs";
 import { homedir } from "node:os";
 import { responseMonitor } from "./response.mjs";
+import { usageTracker } from "./usage.mjs";
+
+function nativeAgent(sessionId, sortAt) {
+  return { paneKey: "structured-agent-session-" + sessionId + ":0", activity: { sortAt } };
+}
 
 function fixture() {
   const tabs = ["older", "newer"].map((sessionId) => ({
@@ -26,7 +31,7 @@ function fixture() {
       case "worktree.ps":
         return {
           worktrees: [
-            { repoId: "p", worktreeId: "w", agents: [], isActive: true },
+            { repoId: "p", worktreeId: "w", agents: tabs.map(t => nativeAgent(t.sessionId, times[t.sessionId])), isActive: true },
           ],
         };
       case "session.tabs.listAll":
@@ -35,13 +40,6 @@ function fixture() {
         };
       case "ui.get":
         return { ui: {} };
-      case "agentSession.conversationOutline":
-        return {
-          humanMessagesOnly: true,
-          entries: [{ itemId: String(times[p.sessionId]) }],
-        };
-      case "agentSession.item":
-        return { item: { observedAt: Number(p.itemId) } };
       case "session.tabs.close":
         writes.push(p);
         tabs.splice(
@@ -84,7 +82,9 @@ test("后台服务保留上轮耗时，清除等待告警和网络探测，重�
     async () => [],
     async () => ({ samples: [{ time: started - 3, ms: 8483 }], tools: new Map() }),
   );
-  const read = makeReader(call, () => started + 60000, null, null, null, monitor);
+  const read = makeReader(call, { now: () => started + 60000, monitor });
+  assert.equal((await read()).response.probeSince, undefined);
+  await new Promise(resolve => setImmediate(resolve));
   assert.equal((await read()).response.probeSince, started);
   status.workingMode = "monitoring";
   status.mainAgent.state = "done";
@@ -92,7 +92,6 @@ test("后台服务保留上轮耗时，清除等待告警和网络探测，重�
   const row = projects[1].items[0].items.find((item) => item.active);
   assert.equal(row.state, "monitoring");
   assert.equal(stateOf({ state: "monitoring" }), "monitoring");
-  assert.equal(row.networkAlert, undefined);
   assert.equal(response.status, "后台运行");
   assert.equal(response.ms, 8483);
   assert.equal(response.waiting, null);
@@ -101,7 +100,7 @@ test("后台服务保留上轮耗时，清除等待告警和网络探测，重�
   status.mainAgent = { state: "working", stateStartedAt: started + 59000 };
   assert.equal((await read()).response.waiting, started + 59000);
 });
-test("保留空项目，AI 活动不改变消息排序，再次发送后置顶", async () => {
+test("保留空项目，仅随原生活动排序时间变化调整顺序", async () => {
   const { call, tabs, times } = fixture(),
     read = makeReader(call);
   const current = async () => {
@@ -114,7 +113,7 @@ test("保留空项目，AI 活动不改变消息排序，再次发送后置顶",
   tabs[0].chatStatus.updatedAt = 99;
   assert.equal((await current())[0].name, "newer");
   times.older = 60;
-  tabs[0].chatStatus.mainAgent.stateStartedAt = 60;
+  tabs[0].chatStatus.state = "done";
   assert.equal((await current())[0].name, "older");
 });
 test("直接关闭目标对话，错工作区和失效标签不执行关闭", async () => {
@@ -337,7 +336,7 @@ test("面板事件触发查询，合并突发通知并补查读取期间的事�
     bindResponse(chat, { state, response: r });
     syncClock();
   }
-  display({ status: "已输出", speed: 42 });
+  display({ status: "已输出", speed: 42, waiting: Date.now() - 6000 });
   assert.equal(latency.textContent, "42 tok/s");
   assert.equal(response.textContent, "已输出");
   for (const status of ["执行命令", "编辑文件", "推理更新", "并行工具"]) {
@@ -413,6 +412,7 @@ test("面板事件触发查询，合并突发通知并补查读取期间的事�
   await fire();
   assert.equal(reads, 5);
   document.hidden = true;
+  listeners.get("botsChanged")();
   agent({ workspaceId: "folder:one", paneKey: "structured-agent-session-orca-id:p",
     sessionId: "provider-id", state: "done", receivedAt: 80,
     mainAgent: { outcome: "failure", stateStartedAt: 70 } });
@@ -423,6 +423,7 @@ test("面板事件触发查询，合并突发通知并补查读取期间的事�
   document.hidden = false;
   await resume();
   assert.equal(snapshotInput.resume, true);
+  assert.equal(snapshotInput.poll, true);
   assert.deepEqual(JSON.parse(JSON.stringify(snapshotInput.events)),
     [{ id: "orca-id", workspace: "folder:one", state: "failed", receivedAt: 80, stateStartedAt: 70 }]);
   await poll.fn();
@@ -436,6 +437,13 @@ test("面板事件触发查询，合并突发通知并补查读取期间的事�
   await toggle.onclick();
   assert.equal(panel.hidden, false);
   assert.equal(samples, 4);
+  assert.equal(snapshotInput.poll, true);
+  listeners.get("botsChanged")();
+  listeners.get("botsChanged")();
+  assert.equal(timers.size, 1);
+  await fire();
+  assert.equal(snapshotInput.poll, false);
+  assert.equal(snapshotInput.resume, false);
   for (const [percent, level] of [
     [80, "warn"], [94, "warn"], [95, "critical"], [100, "critical"],
     [79, ""], [95, "critical"], [null, ""],
@@ -447,7 +455,7 @@ test("面板事件触发查询，合并突发通知并补查读取期间的事�
   }
 });
 
-test("单对话不读历史，增加对话时补齐时间，结构事件及到期重查项目", async () => {
+test("增减对话不读历史，结构事件及到期重查项目", async () => {
   const { call, tabs, times } = fixture();
   const second = tabs.pop();
   let now = 0;
@@ -457,7 +465,7 @@ test("单对话不读历史，增加对话时补齐时间，结构事件及到�
       calls.push(m);
       return call(m, p);
     },
-    () => now,
+    { now: () => now },
   );
   await read();
   assert.equal(
@@ -468,7 +476,7 @@ test("单对话不读历史，增加对话时补齐时间，结构事件及到�
   tabs.push(second);
   const data = await read();
   assert.equal(data.projects[1].items[0].items[0].key, second.id);
-  assert.equal(calls.filter((m) => m === "agentSession.item").length, 2);
+  assert.ok(!calls.some(m => m.startsWith("agentSession.")));
   assert.ok(!calls.includes("repo.list"));
   tabs.pop();
   times.older = 100;
@@ -481,87 +489,67 @@ test("单对话不读历史，增加对话时补齐时间，结构事件及到�
   assert.equal(calls.filter((m) => m === "repo.list").length, 2);
 });
 
-test("运行中的重复轮询只读两份快照，用户追加消息只重查目标对话", async () => {
+test("运行状态、未读和活动顺序更新只需两份原生快照", async () => {
   const { tabs, call, times } = fixture();
   tabs[0].chatStatus.state = "working";
-  const agents = tabs.map((t) => ({
-    paneKey: "structured-agent-session-" + t.sessionId + ":0",
-    prompt: t.title,
-    activity: { unread: false },
-  }));
   const calls = [];
-  let now = 0;
-  const read = makeReader(
-    async (m, p) => {
-      calls.push([m, p?.sessionId]);
-      const r = await call(m, p);
-      if (m === "worktree.ps") r.worktrees[0].agents = agents;
-      return r;
-    },
-    () => now,
-  );
-  await read();
+  const read = makeReader(async (m, p) => {
+    calls.push(m);
+    const result = await call(m, p);
+    if (m === "worktree.ps")
+      for (const agent of result.worktrees[0].agents) agent.activity.unread = true;
+    return result;
+  });
+  assert.equal((await read()).projects[1].items[0].items[0].state, "new");
   calls.length = 0;
-  now = 5100;
-  tabs[0].chatStatus.updatedAt = now;
-  agents[1].activity.unread = true;
-  const data = await read();
-  assert.equal(data.projects[1].items[0].items[0].state, "new");
-  assert.deepEqual(calls.map(([m]) => m).sort(), [
-    "session.tabs.listAll",
-    "worktree.ps",
-  ]);
-  times.older = now;
-  agents[0].prompt = "another message";
+  times.older = 100;
   assert.equal((await read()).projects[1].items[0].items[0].key, tabs[0].id);
-  assert.deepEqual(
-    calls.filter(([m]) => m.startsWith("agentSession.")),
-    [
-      ["agentSession.conversationOutline", "older"],
-      ["agentSession.item", "older"],
-    ],
-  );
+  assert.deepEqual(calls.sort(), ["session.tabs.listAll", "worktree.ps"]);
 });
 
-test("同一线程按最新累计值统计，关掉标签重启后仍保留，重开不重复", async () => {
-  const { call, tabs } = fixture();
-  let saved;
-  const storage = {
-    get: async () => saved,
-    set: async (_, v) => {
-      saved = structuredClone(v);
-    },
+// These tests inspect one completed sample. The live Worker refreshes in the background.
+function readerWithUsage(call, load) {
+  const usage = usageTracker(load);
+  const read = makeReader(call, { usage });
+  return async () => {
+    await usage.refresh();
+    return read();
   };
+}
+
+test("累计按当前来源去重，关闭后仍统计有记录的线程，重启不依赖旧账本", async () => {
+  const { call, tabs } = fixture();
   const row = { workspace: "w", session: "older", thread: "abc", tokens: 1200 };
   let rows = [row, row];
-  const start = () => makeReader(call, Date.now, storage, async () => rows);
+  const start = () => readerWithUsage(call, async () => rows);
   let read = start();
   const snapshot = async () => (await read()).projects[1];
   const p = await snapshot();
   assert.equal(p.tokens, 1200);
   assert.equal(p.items[0].items.find((t) => t.name === "older").tokens, 1200);
   const tab = tabs.shift();
-  rows = [];
   read = start();
   assert.equal((await snapshot()).items[0].tokens, 1200);
   tabs.push(tab);
   rows = [{ ...row, tokens: 1500 }];
   assert.equal((await snapshot()).tokens, 1500);
+  rows = [{ ...row, tokens: 800 }];
+  assert.equal((await snapshot()).tokens, 800);
+  rows = [];
+  assert.equal((await snapshot()).items[0].tokens, null);
+  read = start();
+  assert.equal((await snapshot()).items[0].tokens, null);
 });
 
 test("工作区包含已关闭对话，读取失败时保留用量，缺失值可序列化", async () => {
   const { call } = fixture();
-  const saved = [
-    { workspace: "w", session: "closed", thread: "c", tokens: 300 },
-  ];
   let offline = false;
-  const read = makeReader(
+  const read = readerWithUsage(
     call,
-    Date.now,
-    { get: async () => saved, set: async () => {} },
     async () => {
       if (offline) throw Error("offline");
       return [
+        { workspace: "w", session: "closed", thread: "c", tokens: 300 },
         { workspace: "w", session: "older", thread: "a", tokens: 700 },
         { workspace: "other", session: "other", thread: "b", tokens: 5000 },
       ];
@@ -573,8 +561,7 @@ test("工作区包含已关闭对话，读取失败时保留用量，缺失值�
   assert.equal(snapshot.projects[1].items[0].items[0].tokens, null);
   offline = true;
   const stale = await read();
-  assert.equal(stale.warning, "");
-  assert.match((await read()).warning, /Token/);
+  assert.match(stale.warning, /Token/);
   offline = false;
   assert.equal((await read()).warning, "");
   assert.equal(stale.projects[1].tokens, 1000);
@@ -609,11 +596,13 @@ test("子线程和多级后代只计入父对话一次，包含已关闭线程",
     INSERT INTO thread_spawn_edges VALUES ('a','b','closed'),('b','c','open');`,
   ]);
   const { call } = fixture();
-  const read = makeReader(
+  const read = readerWithUsage(
     call,
-    Date.now,
-    { get: async () => null, set: async () => {} },
-    () => readUsage(db, codex),
+    async () => {
+      const rows = await readUsage(db, codex);
+      assert.deepEqual(rows.map(r => r.created), [1, 2, 3]);
+      return rows;
+    },
   );
   const { projects, warning } = await read();
   assert.equal(warning, "");
@@ -685,8 +674,9 @@ test("今日用量跨午夜按差值计算，去重并只用近 30 秒输出计�
 
 test("AI 响应跟随当前标签，关闭所有对话后清除关联", async () => {
   const { call, tabs } = fixture();
-  const read = makeReader(call, Date.now, null, null, null, (targets) =>
-    targets.find((t) => t.row.active)?.session);
+  const read = makeReader(call, {
+    monitor: { refresh() {}, apply: targets => targets.find(t => t.row.active)?.session },
+  });
   assert.equal((await read()).response, "older");
   tabs.shift();
   tabs[0].chatStatus.state = "working";
@@ -697,7 +687,6 @@ test("AI 响应跟随当前标签，关闭所有对话后清除关联", async ()
 
 test("DSH 多帧、嵌套子会话和编排 Worker 按模型汇总，重复关联只计一次", async (t) => {
   const { dshReader } = await import("./dsh.mjs");
-  const { usageTracker } = await import("./usage.mjs");
   const { tokenMeter } = await import("./overview.mjs");
   const fs = await import("node:fs");
   const { zstdCompressSync } = await import("node:zlib");
@@ -757,8 +746,8 @@ test("DSH 多帧、嵌套子会话和编排 Worker 按模型汇总，重复关�
   assert.equal(today.today, 35);
   assert.equal(today.speed, 0);
   assert.equal(today.parts.find((x) => x.model === "未知模型").tokens, 20);
-  const parent = {},
-    worker = {},
+  const parent = { sessionId: "parent" },
+    worker = { sessionId: "worker" },
     w = { key: "w", items: [parent, worker] },
     project = { items: [w] };
   const codex = {
@@ -767,26 +756,9 @@ test("DSH 多帧、嵌套子会话和编排 Worker 按模型汇总，重复关�
     workspace: "w",
     tokens: 100,
   };
-  let saved = [codex];
-  const update = usageTracker(
-    {
-      get: async () => saved,
-      set: async (_, value) => {
-        saved = JSON.parse(JSON.stringify(value));
-      },
-    },
-    async () => [...rows, { ...codex, model: "gpt" }],
-  );
-  assert.equal(
-    await update(
-      [project],
-      new Map([
-        [parent, "parent"],
-        [worker, "worker"],
-      ]),
-    ),
-    "",
-  );
+  const tracker = usageTracker(async () => [...rows, { ...codex, model: "gpt" }]);
+  await tracker.refresh();
+  assert.equal(tracker.apply([project]), "");
   assert.equal(worker.tokens, 85);
   for (const item of [parent, w, project]) {
     assert.equal(item.tokens, 185);
@@ -796,7 +768,6 @@ test("DSH 多帧、嵌套子会话和编排 Worker 按模型汇总，重复关�
     );
     assert.equal(item.parts.find((x) => x.model === "gpt").tokens, 100);
   }
-  assert.equal(saved.length, 3);
   assert.equal(
     (await tokenMeter()((await read(day + 86400000)).rows, day + 86400000))
       .today,
@@ -806,7 +777,7 @@ test("DSH 多帧、嵌套子会话和编排 Worker 按模型汇总，重复关�
 
 test("Bot 跨工作区平铺排序，只汇总打开的对话并保留子智能体", async () => {
   const { call, tabs } = fixture();
-  const read = makeReader(
+  const read = readerWithUsage(
     async (method, params) => {
       if (method === "worktree.ps")
         return {
@@ -818,7 +789,7 @@ test("Bot 跨工作区平铺排序，只汇总打开的对话并保留子智能�
               botHome: true,
               agents: [],
             },
-            { repoId: "p", worktreeId: "b", bot: "B", agents: [] },
+            { repoId: "p", worktreeId: "b", bot: "B", agents: [nativeAgent("newer", 20)] },
             { repoId: "p", worktreeId: "regular", agents: [] },
           ],
         };
@@ -831,8 +802,6 @@ test("Bot 跨工作区平铺排序，只汇总打开的对话并保留子智能�
         };
       return call(method, params);
     },
-    Date.now,
-    { get: async () => [], set: async () => {} },
     async () => [
       { workspace: "folder:a", session: "older", thread: "1", tokens: 10 },
       {
@@ -954,29 +923,36 @@ test("Bot 标签按所属工作区切换并直接关闭目标", async () => {
   assert.equal(restored.length, 1);
 });
 
-test("临时异常重试成功，诊断只保存来源和错误码等元数据", async () => {
-  const { usageTracker } = await import("./usage.mjs");
-  const saved = {};
+test("Worker 首次用量失败即提示，恢复后清除，全程不读写旧账本和诊断", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: new Date(2026, 2, 15, 12) });
+  const keys = new Set(), handlers = {};
   let attempts = 0;
-  const update = usageTracker(
-    {
-      get: async (k) => saved[k],
-      set: async (k, v) => {
-        saved[k] = v;
-      },
-    },
-    async () => {
-      if (++attempts === 1)
-        throw Object.assign(Error("private"), { code: "EBUSY" });
-      return [{ session: "s", thread: "t", workspace: "w", tokens: 42 }];
-    },
-  );
-  const chat = {};
-  assert.equal(await update([], new Map([[chat, "s"]])), "");
-  assert.equal(chat.tokens, 42);
-  assert.equal(saved.tokenError.code, "EBUSY");
-  assert.equal(saved.tokenError.source, "usage");
-  assert.doesNotMatch(JSON.stringify(saved.tokenError), /private/);
+  const dispose = register({
+    panels: { handle: (key, fn) => handlers[key] = fn, post() {} },
+    storage: { get(key) { keys.add(key); }, set(key) { keys.add(key); } },
+  }, fixture().call, async () => {
+    if (++attempts === 1) throw Error("private");
+    return { rows: [{ session: "older", thread: "t", workspace: "w", provider: "DSH",
+      tokens: 42, today: 12 }], missing: 0 };
+  });
+  t.after(dispose);
+  await handlers.snapshot();
+  const failed = (await handlers.overview()).usage;
+  assert.equal(failed.today, null);
+  assert.equal(failed.missing, 1);
+  const first = await handlers.snapshot();
+  assert.equal(attempts, 1);
+  assert.match(first.warning, /Token/);
+  assert.doesNotMatch(first.warning, /private/);
+  assert.equal(first.projects[1].items[0].tokens, null);
+  t.mock.timers.tick(5000);
+  assert.equal((await handlers.overview()).usage.today, 12);
+  await handlers.snapshot();
+  const next = await handlers.snapshot();
+  assert.equal(next.warning, "");
+  assert.equal(next.projects[1].tokens, 42);
+  assert.equal(attempts, 2);
+  assert.ok(!keys.has("tokenError") && !keys.has("tokenUsage"));
 });
 
 test("DSH 读取出错后可立即重试，成功后继续缓存", async () => {
@@ -995,33 +971,22 @@ test("DSH 读取出错后可立即重试，成功后继续缓存", async () => {
 test("今日用量在来源缺失时保留上次采样，恢复后清除告警，跨日不沿用", async () => {
   const { todayReader } = await import("./overview.mjs");
   const now = new Date(2026, 2, 15, 12).getTime();
-  let missing = 0,
-    total = 120,
-    diagnostic;
-  const read = todayReader(
-    async () => ({
-      rows: [{ provider: "DSH", thread: "one", today: total }],
-      missing,
-      failure: missing ? { source: "codex-db", error: { code: 5 } } : undefined,
-    }),
-    {
-      set: async (_, entry) => {
-        diagnostic = entry;
-      },
-    },
-  );
+  let missing = 0, total = 120;
+  const read = todayReader(async () => ({
+    rows: [{ provider: "DSH", thread: "one", today: total }], missing,
+  }));
   assert.equal((await read(now)).today, 120);
   missing = 1;
   total = 10;
   const stale = await read(now);
-  assert.equal(stale.missing, 0);
+  assert.equal(stale.missing, 1);
   assert.equal(stale.today, 120);
-  assert.equal(diagnostic.source, "codex-db");
   assert.equal((await read(now)).missing, 1);
   missing = 0;
   assert.equal((await read(now)).missing, 0);
   missing = 1;
-  assert.equal(await read(now + 86400000), null);
+  total = 0;
+  assert.equal((await read(now + 86400000)).today, null);
 });
 
 test("原生确认取消关闭时静默保留标签，其他关闭错误仍提示", async () => {
@@ -1063,7 +1028,7 @@ test("项目最近关闭按检测时间倒序，重启可恢复指定对话，�
     active = false;
   function start() {
     const handlers = {};
-    register(
+    handlers.dispose = register(
       {
         panels: { handle: (key, fn) => (handlers[key] = fn) },
         storage: {
@@ -1127,6 +1092,7 @@ test("项目最近关闭按检测时间倒序，重启可恢复指定对话，�
     true,
   );
   assert.deepEqual(await history(), ["newer", "older"]);
+  await h.dispose();
   h = start();
   assert.deepEqual(await history(), ["newer", "older"]);
   const action = {
@@ -1147,9 +1113,11 @@ test("项目最近关闭按检测时间倒序，重启可恢复指定对话，�
   assert.deepEqual(reveals, ["older", "older"]);
   tabs.push(original[1]);
   assert.deepEqual(await history(), []);
+  await h.dispose();
 });
 
-test("每个项目独立保留 30 条，移除工作区不计为关闭，存储失败后重试", async () => {
+test("每个项目独立保留 30 条，移除工作区不计为关闭，存储失败后重试", async t => {
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: 10000 });
   const { recentHistory } = await import("./recent.mjs");
   let saved,
     fail = true;
@@ -1164,20 +1132,23 @@ test("每个项目独立保留 30 条，移除工作区不计为关闭，存储�
   const b = { key: "B", items: [{ key: "wb", items: [] }] };
   const removed = {
     key: "R",
-    items: [{ key: "wr", items: [{ name: "removed" }] }],
+    items: [{ key: "wr", items: [{ name: "removed", sessionId: "removed" }] }],
   };
-  const sessions = new Map([[removed.items[0].items[0], "removed"]]);
   for (const p of [a, b])
     for (let i = 0; i < 31; i++) {
-      const tab = { name: p.key + i };
-      sessions.set(tab, tab.name);
+      const tab = { name: p.key + i, sessionId: p.key + i };
       p.items[0].items.push(tab);
     }
-  await track([a, b, removed], sessions);
+  await track([a, b, removed]);
   a.items[0].items.shift();
-  await assert.rejects(track([a, b], sessions), /offline/);
+  track([a, b]);
+  t.mock.timers.tick(300);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(saved, undefined);
+  assert.equal(a.recent[0].session, "A0");
   fail = false;
-  await track([a, b], sessions);
+  t.mock.timers.tick(1000);
+  await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(
     saved.map((t) => t.session),
     ["A0"],
@@ -1185,7 +1156,7 @@ test("每个项目独立保留 30 条，移除工作区不计为关闭，存储�
   for (let i = 0; i < 31; i++) {
     a.items[0].items.shift();
     b.items[0].items.shift();
-    await track([a, b], sessions);
+    await track([a, b]);
   }
   for (const p of [a, b]) {
     assert.deepEqual(
@@ -1193,6 +1164,7 @@ test("每个项目独立保留 30 条，移除工作区不计为关闭，存储�
       Array.from({ length: 30 }, (_, i) => p.key + (30 - i)),
     );
   }
+  await track.dispose();
   assert.equal(saved.length, 60);
 });
 
@@ -1312,13 +1284,17 @@ test("最近关闭保留完整长标题，重载后仍可区分末尾内容", as
     set: (_, rows) => { saved = structuredClone(rows); },
   };
   const track = recentHistory(storage);
-  const tab = { name: "项目".repeat(128) + "日报 📊" };
+  const tab = { sessionId: "s", name: "项目".repeat(128) + "日报 📊" };
   const workspace = { key: "w", items: [tab] };
   const project = { key: "p", items: [workspace] };
-  await track([project], new Map([[tab, "s"]]));
+  await track([project]);
   workspace.items = [];
-  await track([project], new Map());
-  await recentHistory(storage)([project], new Map());
+  await track([project]);
+  await track.dispose();
+  const reload = recentHistory(storage);
+  await new Promise(resolve => setImmediate(resolve));
+  reload([project]);
+  await reload.dispose();
   assert.equal(project.recent[0].name, tab.name);
 });
 
@@ -1343,8 +1319,6 @@ function navigationFixture(count, loadTasks, loadUsage, storage) {
       activations.push(active);
       return {};
     }
-    if (method === "agentSession.conversationOutline")
-      return { humanMessagesOnly: true, entries: [] };
     return call(method, params);
   }, loadUsage, loadTasks);
   return { handlers, tabs, activations, posts,
@@ -1435,7 +1409,30 @@ test("快捷键期限包含排队时间，超时后即使查询返回也不补�
   assert.deepEqual(posts, []);
 });
 
-test("快照仍在统计用量时，快捷键可完成切换", { timeout: 3000 }, async () => {
+test("列表与概览共享读取，迟到的统计按会话归属且不改写先前快照", async () => {
+  let calls = 0;
+  const release = Promise.withResolvers();
+  const { handlers, tabs } = navigationFixture(2, undefined, async () => {
+    calls++;
+    await release.promise;
+    return { rows: [
+      { session: "0", workspace: "w", thread: "t", provider: "DSH", tokens: 130, today: 25 },
+    ], missing: 0 };
+  });
+  const first = await handlers.snapshot();
+  const overview = handlers.overview();
+  tabs.reverse();
+  await handlers.snapshot();
+  release.resolve();
+  assert.equal((await overview).usage.today, 25);
+  const current = await handlers.snapshot();
+  assert.equal(calls, 1);
+  assert.equal(first.projects[1].items[0].items[0].tokens, null);
+  assert.deepEqual(current.projects[1].items[0].items.map(t => [t.sessionId, t.tokens]),
+    [["1", null], ["0", 130]]);
+});
+
+test("统计用量挂起时，列表和快捷键均可用", { timeout: 3000 }, async () => {
   const entered = Promise.withResolvers(), release = Promise.withResolvers();
   const { handlers, activations } = navigationFixture(2, undefined, async () => {
     entered.resolve();
@@ -1445,11 +1442,11 @@ test("快照仍在统计用量时，快捷键可完成切换", { timeout: 3000 }
   const snapshot = handlers.snapshot();
   await entered.promise;
   try {
+    assert.equal((await snapshot).projects[1].items[0].items[0].tokens, null);
     assert.equal(await handlers.nextUnread(), "已切换对话");
     assert.deepEqual(activations, ["1"]);
   } finally {
     release.resolve();
-    await snapshot;
   }
 });
 
@@ -1494,7 +1491,7 @@ test("后台监控优先采用原生未读标记，缺失时按主对话完成�
     if (method === "ui.get") result.ui.acknowledgedAgentsByPaneKey = { [agent.paneKey]: 50 };
     return result;
   });
-  const row = async () => (await read()).projects[1].items[0].items[0];
+  const row = async () => (await read()).projects[1].items[0].items.find(t => t.key === tabs[1].id);
   assert.equal((await row()).unread, true);
   agent.activity.unread = false;
   assert.equal((await row()).unread, false);
@@ -1583,8 +1580,8 @@ test("贴边按原顺序为上下两组留位，滚回原位解除，窄视口�
 
 test("独立派发未结束时主对话保留未读但按运行展示，结束后恢复原生状态", async () => {
   const { call, tabs } = fixture();
-  let counts = new Map([["newer", 3]]);
-  const read = makeReader(call, Date.now, null, null, null, null, async () => ({ counts }));
+  let counts = new Map([["newer", 3]]), time = 0;
+  const read = makeReader(call, { now: () => time, loadTasks: async () => ({ counts }) });
   const rows = async () => (await read()).projects[1].items[0].items;
   const [parent, other] = await rows();
   assert.equal(parent.state, "run");
@@ -1602,6 +1599,7 @@ test("独立派发未结束时主对话保留未读但按运行展示，结束�
   assert.equal((await rows())[0].unread, false);
   assert.equal((await rows())[0].state, "run");
   counts = new Map();
+  time += 5000;
   assert.equal((await rows())[0].state, "read");
   tabs[1].chatStatus.mainAgent.stateStartedAt = 40;
   assert.equal((await rows())[0].state, "new");
@@ -1637,8 +1635,10 @@ test("派发对话不提示未读、不进入响应监测，保留工作树和�
   const { tabs, call } = fixture();
   const tasks = { counts: new Map(), parents: new Map([["newer", "older"]]) };
   let targets;
-  const read = makeReader(call, Date.now, null, null, null,
-    async rows => { targets = rows.map(r => r.session); }, async () => tasks);
+  const read = makeReader(call, {
+    monitor: { refresh(rows) { targets = rows.map(r => r.session); }, apply() {} },
+    loadTasks: async () => tasks,
+  });
   for (const [state, expected] of [["done", "read"], ["working", "run"], ["waiting", "wait"],
     ["failed", "fail"], ["monitoring", "monitoring"]]) {
     tabs[1].chatStatus.state = state;
@@ -1747,14 +1747,17 @@ test("同名同路径项目按仓库 ID 分组，显示 SSH 和配对主机名�
     throw Error(method);
   };
   let calls = 0, time = 0;
-  const read = makeReader(call, () => time, null, null, null, null, null, null, async () => {
+  async function getHosts() {
     calls++;
     if (calls === 3) throw Error("offline");
     return [
       { kind: "ssh", id: "dev/1", name: "build" },
       { kind: "environment", id: "dev", name: calls === 1 ? "test" : "build" },
     ];
-  });
+  }
+  const read = makeReader(call, { now: () => time, getHosts });
+  const initial = await read();
+  assert.deepEqual(initial.projects.map(p => p.host), ["ssh:dev%2F1", "runtime:dev", undefined]);
   const { projects, warning, layoutComplete } = await read();
   assert.equal(layoutComplete, false);
   assert.match(warning, /部分主机/);
@@ -1764,8 +1767,164 @@ test("同名同路径项目按仓库 ID 分组，显示 SSH 和配对主机名�
   await read();
   assert.equal(calls, 1);
   time += 60000;
+  assert.equal((await read()).projects[0].host, "build");
   const renamed = await read();
   assert.deepEqual(renamed.projects.map(p => p.host), ["build · ssh:dev%2F1", "build · runtime:dev", undefined]);
   time += 60000;
   assert.deepEqual(await read(), renamed);
+  assert.equal(calls, 3);
+  assert.deepEqual(await read(), renamed);
+});
+
+test("未列入项目的文件夹不反复触发查询，新 ID、结构变化和到期仍刷新", async () => {
+  let time = 0, calls = 0;
+  const repos = [{ id: "p" }];
+  const worktrees = [{ worktreeId: "folder:a", repoId: "unlisted", agents: [] }];
+  const read = makeReader(async method => {
+    if (method === "repo.list") {
+      calls++;
+      return { repos };
+    }
+    if (method === "worktree.ps") return { worktrees };
+    if (method === "session.tabs.listAll") return { snapshots: [] };
+    throw Error(method);
+  }, { now: () => time });
+  await read();
+  await read({ poll: true });
+  assert.equal(calls, 1);
+  worktrees.push({ worktreeId: "folder:b", repoId: "other", agents: [] });
+  await read();
+  await read();
+  assert.equal(calls, 2);
+  repos.push({ id: "new" });
+  worktrees.push({ worktreeId: "w", repoId: "new", agents: [] });
+  assert.equal((await read()).projects.at(-1).items[0].key, "w");
+  await read();
+  assert.equal(calls, 3);
+  repos.push({ id: "other" });
+  assert.equal((await read({ structure: true })).projects.at(-1).key, "other");
+  await read();
+  assert.equal(calls, 4);
+  time += 60000;
+  repos.push({ id: "unlisted" });
+  assert.equal((await read()).projects.at(-1).key, "unlisted");
+  assert.equal(calls, 5);
+});
+
+test("普通刷新复用派发关系，快捷键按最新归属跳过新子任务", async () => {
+  let reads = 0;
+  const { handlers, activations } = navigationFixture(3, async () => ({
+    counts: new Map(), parents: ++reads === 1 ? new Map() : new Map([["1", "0"]]),
+  }));
+  await handlers.snapshot();
+  await handlers.snapshot();
+  assert.equal(reads, 1);
+  await handlers.nextUnread();
+  assert.deepEqual(activations, ["2"]);
+  assert.equal(reads, 2);
+  const data = await handlers.snapshot();
+  assert.ok(data.projects[1].items[0].items.find(t => t.sessionId === "1").taskParent);
+  assert.equal(reads, 2);
+});
+
+test("派发查询失败不缓存，结构变化、恢复显示和下一轮轮询重新读取", async () => {
+  let time = 0, reads = 0;
+  const read = makeReader(fixture().call, {
+    now: () => time,
+    async loadTasks() {
+      if (++reads === 1) throw Error("offline");
+      return { counts: new Map() };
+    },
+  });
+  assert.match((await read()).warning, /子任务/);
+  assert.equal((await read()).warning, "");
+  await read();
+  assert.equal(reads, 2);
+  await read({ structure: true });
+  await read({ resume: true });
+  time += 5000;
+  await read({ poll: true });
+  assert.equal(reads, 5);
+});
+
+test("主机名和响应日志同时挂起时，列表先返回且不重复查询，迟到结果不串回合", { timeout: 2000 }, async () => {
+  const { tabs, call } = fixture();
+  const status = tabs[0].chatStatus = { state: "working", stateStartedAt: 1000 };
+  const hosts = Promise.withResolvers(), logs = Promise.withResolvers();
+  let time = 60000, hostCalls = 0, reads = 0;
+  const monitor = responseMonitor(
+    async () => [{ session: "older", id: "a", provider: "openai", path: homedir() + "/.codex/a.jsonl" }],
+    async () => [],
+    async () => {
+      reads++;
+      return logs.promise;
+    },
+  );
+  const read = makeReader(async (method, params) => {
+    const result = await call(method, params);
+    if (method === "repo.list") result.repos[0].executionHostId = "ssh:demo";
+    return result;
+  }, {
+    now: () => time,
+    monitor,
+    getHosts() {
+      hostCalls++;
+      return hosts.promise;
+    },
+  });
+  const first = await read();
+  assert.equal(first.projects[1].host, "ssh:demo");
+  assert.equal(first.projects[1].items[0].items.find(t => t.active).state, "run");
+  assert.equal(first.response?.probeSince, undefined);
+  status.state = "waiting";
+  time += 61000;
+  const next = await read();
+  assert.equal(next.projects[1].items[0].items.find(t => t.active).state, "wait");
+  status.state = "working";
+  status.stateStartedAt = time;
+  await read();
+  assert.deepEqual([hostCalls, reads], [1, 1]);
+  hosts.resolve([{ kind: "ssh", id: "demo", name: "build" }]);
+  logs.resolve({ samples: [], tools: new Map(), progress: 1000 });
+  await new Promise(resolve => setImmediate(resolve));
+  const fresh = await read();
+  assert.equal(fresh.projects[1].host, "build");
+  assert.equal(fresh.response?.probeSince, undefined);
+  assert.equal(first.projects[1].host, "ssh:demo");
+  assert.equal(first.response?.probeSince, undefined);
+});
+
+test("右键菜单打开后后台行变成同 ID 原生行，旧菜单仍只能请求移除", async () => {
+  let click;
+  const requests = [], menu = { dataset: {} };
+  const element = { style: { setProperty() {} }, showPopover() {}, hidePopover() {},
+    querySelector: () => menu };
+  const api = runInNewContext(script.replace("void init();", `
+    refresh = () => {};
+    ({ tree, show(t) {
+      bots = { key: "bots", items: [t] };
+      return { key: keyOf(t), button: closeButton(t) };
+    } })
+  `), {
+    innerWidth: 800, innerHeight: 600,
+    document: {
+      querySelector: () => element,
+      createElement: () => ({ dataset: {}, getAttribute() {},
+        setAttribute(key, value) { this[key] = value; }, querySelector: () => null }),
+      addEventListener(name, fn) { if (name === "click") click = fn; },
+    },
+    window: { addEventListener() {} },
+    ResizeObserver: class { observe() {} },
+    orca: { plugin: { request: async (_, input) => { requests.push(input.op); return { ok: true }; } } },
+  });
+  const row = { id: 5, key: "agent-session:s", sessionId: "s", workspace: "folder:w" };
+  const background = api.show({ ...row, backgroundSession: "s" });
+  api.tree.oncontextmenu({ target: { closest: () => ({ querySelector: () => background.button }) },
+    preventDefault() {}, clientX: 20, clientY: 40 });
+  assert.equal(menu.textContent, "从导航中移除");
+  const native = api.show(row);
+  assert.notEqual(native.key, background.key);
+  await click({ target: { closest: () => menu } });
+  await click({ target: { closest: () => native.button } });
+  assert.deepEqual(requests, ["dismiss", "close"]);
 });

@@ -946,16 +946,25 @@
   }
   const request = (name, input = {}) => orca.plugin.request(name, input);
   const temporarilyOpen = new Set();
-  function attach(list, parent) {
+  function attach(list, parent, missing) {
     for (const x of list) {
       x.token = JSON.stringify([parent, x.key]);
       if (!ids.has(x.token)) ids.set(x.token, ++serial);
       x.id = ids.get(x.token);
+      missing?.delete(x.token);
       if (x.items) {
         if (temporarilyOpen.has(x.token)) x.fold = false;
-        attach(x.items, x.token);
+        attach(x.items, x.token, missing);
       } else if (x.active) active = x;
     }
+  }
+  // Tokens encode [parent, key]. Only absent rows need an ancestry check.
+  function protectedByGroup(token, groups) {
+    while (token !== "root" && token !== "sections") {
+      if (groups.has(token)) return true;
+      token = JSON.parse(token)[0];
+    }
+    return false;
   }
   const syncLayout = createLayoutSync(temporarilyOpen);
   function receiveLayout(update) {
@@ -1001,7 +1010,7 @@
   let structureChanged = false;
   const recentStates = new Map();
   const botEvents = new Map();
-  let resumeBots = true;
+  let resumeBots = true, pollBots = false;
   function onAgentStatus(event) {
     if (event?.paneKey) {
       const signature = JSON.stringify([
@@ -1125,9 +1134,9 @@
       const beforeNavigation = navigationVersion;
       const events = [...botEvents.values()];
       botEvents.clear();
-      const resume = resumeBots;
-      resumeBots = false;
-      const data = await request("snapshot", { structure, events, resume });
+      const resume = resumeBots, poll = pollBots;
+      resumeBots = pollBots = false;
+      const data = await request("snapshot", { structure, events, resume, poll });
       if (document.hidden) return;
       if (busy || drag || closing.length !== closeCount || beforeNavigation !== navigationVersion) {
         pending = true;
@@ -1154,8 +1163,21 @@
       projects = data.projects;
       active = null;
       bots = data.bots;
-      if (bots) attach([bots], "sections");
-      attach(projects, "root");
+      const missing = layoutComplete ? new Set(ids.keys()) : null;
+      if (bots) attach([bots], "sections", missing);
+      attach(projects, "root", missing);
+      if (missing?.size) {
+        const protectedGroups = new Set((data.hiddenProjectIds ?? []).map(id => JSON.stringify(["root", id])));
+        for (const p of projects)
+          for (const w of p.items)
+            if (w.tabsMissing) protectedGroups.add(w.token);
+        for (const token of missing) {
+          if (protectedGroups.size && protectedByGroup(token, protectedGroups)) continue;
+          showAll.delete(ids.get(token));
+          temporarilyOpen.delete(token);
+          ids.delete(token);
+        }
+      }
       for (const id of expanded)
         if (!find(id)[2]?.agents?.length) expanded.delete(id);
 
@@ -1260,7 +1282,8 @@
     }
   }
 
-  const keyOf = (item) => item.taskParent ? "task-" + item.id : String(item.id);
+  const keyOf = (item) => (item.backgroundSession ? "background-" : "") +
+    (item.taskParent ? "task-" : "") + item.id;
   const caption = '<span class="cut"></span>';
   const compact = new Intl.NumberFormat("en-US", {
     notation: "compact",
@@ -1395,6 +1418,11 @@
     });
   }
   const expanded = new Set();
+  function closeButton(t) {
+    return t.backgroundSession
+      ? button("dismiss", t.id, "close", icon("close"), "从导航中移除")
+      : button("close", t.id, "close", icon("close"), "关闭对话");
+  }
   function createRow(t) {
     const wrapper = document.createElement("div");
     const el = document.createElement("div");
@@ -1405,7 +1433,7 @@
       slot.entry = el;
       el.classList.add("task");
       el.append(button("select", t.id, "chat", icon("turn") + '<span class="dot"></span>' + caption + icon("arrow")),
-        button("close", t.id, "close", icon("close"), "关闭对话"));
+        closeButton(t));
       slot.append(el);
       return slot;
     }
@@ -1422,7 +1450,7 @@
     const signals = document.createElement("span");
     signals.className = "signals";
     chat.prepend(signals);
-    el.append(chat, button("close", t.id, "close", icon("close"), "关闭对话"));
+    el.append(chat, closeButton(t));
     el.append(button("agents", t.id, "agents-toggle", icon("arrow")));
     const slot = document.createElement("div");
     slot.className = "chat-slot";
@@ -1744,7 +1772,7 @@
         ...(restoring ? { session: t.session } : {}),
       });
       if (!r.ok) throw Error(r.error);
-      if (op === "close" && r.closedSession)
+      if (r.closedSession)
         closing.push({ project: p, rowId: keyOf(t), session: r.closedSession });
       if (restoring) {
         expandGroup(p, w);
@@ -1771,7 +1799,10 @@
     const row = e.target.closest(".entry");
     if (!row || busy) return;
     e.preventDefault();
-    chatMenu.querySelector("button").dataset.id = row.querySelector(".chat").dataset.id;
+    const close = row.querySelector(".close"), menu = chatMenu.querySelector("button");
+    menu.dataset.id = close.dataset.id;
+    menu.dataset.act = close.dataset.act;
+    menu.textContent = close.title;
     chatMenu.showPopover();
     chatMenu.style.left = Math.max(0, Math.min(e.clientX, innerWidth - chatMenu.offsetWidth)) + "px";
     chatMenu.style.top = Math.max(0, Math.min(e.clientY, innerHeight - chatMenu.offsetHeight)) + "px";
@@ -1811,9 +1842,10 @@
         return action("open", p, w);
       case "select":
         return action("select", p, w, t);
+      case "dismiss":
       case "close":
         chatMenu.hidePopover();
-        if (t) return action("close", p, w, t);
+        if (t) return action(b.dataset.act, p, w, t);
         break;
     }
   });
@@ -1975,7 +2007,6 @@
         if (elapsed >= 10) tone = "warn";
         if (elapsed >= 30) state = "疑似卡住";
         else if (elapsed >= 10) state = "响应较慢";
-        else if (elapsed >= 5) state = "等待中";
         if (probeEnabled && r.probeSince) state += " " + elapsed + "s";
         else if (state === "等待中" || tone === "warn") detail = elapsed + "s";
       }
@@ -2168,6 +2199,7 @@
       alertUser("概览偏好读取失败 " + e.message);
     }
     orca.plugin.on("layoutChanged", receiveLayout);
+    orca.plugin.on("botsChanged", scheduleRefresh);
     orca.plugin.on("revealChat", (target) => {
       if (document.hidden) return;
       navigationVersion++;
@@ -2184,6 +2216,7 @@
       if (document.hidden) showResponse(null);
       syncClock();
       recentStates.clear();
+      pollBots = !document.hidden;
       await refresh();
       await refreshOverview();
     }

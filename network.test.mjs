@@ -72,8 +72,11 @@ test("仅当前对话达到等待阈值才触发，重试保留，工具、恢�
     async () => ({ samples: [], tools, progress }),
   );
   const row = { active: false };
-  const snapshot = (offset, state = "run") =>
-    monitor([{ session: "a", row, state, started: start }], start + offset);
+  const snapshot = async (offset, state = "run") => {
+    const targets = [{ session: "a", row, state, started: start }];
+    await monitor.refresh(targets, start + offset);
+    return monitor.apply(targets, start + offset);
+  };
   assert.equal((await snapshot(10000)).probeSince, undefined);
   row.active = true;
   assert.equal((await snapshot(10001)).probeSince, start);

@@ -1,4 +1,3 @@
-import { setTimeout as delay } from "node:timers/promises";
 import { execFile } from "node:child_process";
 import { homedir } from "node:os";
 import { pathToFileURL } from "node:url";
@@ -26,7 +25,7 @@ export async function readUsage(
     )
     SELECT f.session, f.workspace, f.thread, t.tokens_used AS tokens, t.model,
       e.status AS state, t.agent_nickname AS nickname,
-      t.rollout_path AS path, t.updated_at AS updated
+      t.rollout_path AS path, t.created_at AS created, t.updated_at AS updated
     FROM family f JOIN codex.threads t ON t.id=f.thread
     LEFT JOIN codex.thread_spawn_edges e ON e.child_thread_id=f.thread
     ORDER BY t.created_at, t.id;`;
@@ -69,17 +68,16 @@ const loadDsh = dshReader(async () => {
 });
 
 export async function loadUsage() {
-  let failure;
   const [codex, dsh] = await Promise.all([
-    readUsage().catch((error) => {
-      failure = { source: "codex-db", error };
-      return null;
-    }),
+    readUsage().catch(() => null),
     loadDsh(),
   ]);
+  const incomplete = [];
+  if (!codex) incomplete.push("Codex");
+  if (dsh.missing) incomplete.push("DSH");
   return {
     rows: [...(codex ?? []), ...dsh.rows],
-    failure: failure ?? dsh.failure,
+    incomplete,
     missing: dsh.missing + Number(!codex),
   };
 }
@@ -106,153 +104,99 @@ function valid(r) {
     r.tokens >= 0
   );
 }
-// Count failed refreshes, not attempts. Keep diagnostics independent of the ledger.
-export function usageRefresh(storage) {
-  let failed = false;
-  return async (read) => {
-    let entry,
-      value,
-      success = false;
-    for (let attempt = 0; attempt < 2; attempt++) {
-      value = undefined;
-      let source = "usage",
-        failure;
-      try {
-        value = await read((stage) => {
-          source = stage;
-        });
-        if (!value.missing) {
-          success = true;
-          break;
-        }
-        failure = value.failure ?? { source, error: { code: "INCOMPLETE" } };
-      } catch (error) {
-        failure = { source, error };
-      }
-      const error = failure.error;
-      const code = error?.killed
-        ? "TIMEOUT"
-        : error?.stderr?.includes("database is locked")
-          ? "SQLITE_BUSY"
-          : (error?.code ?? error?.name);
-      entry = {
-        time: new Date().toISOString(),
-        source: failure.source,
-        code: /^[A-Za-z0-9_-]{1,64}$/.test(String(code ?? ""))
-          ? String(code)
-          : "UNKNOWN",
-      };
-      if (!attempt) await delay(200);
-    }
-    if (entry) {
-      try {
-        await storage.set("tokenError", entry);
-      } catch {
-        console.warn("Token diagnostic", entry);
-      }
-    }
-    const warn = failed && !success;
-    failed = !success;
-    return { value, warn };
+// One Worker shares one sample across panels, including a slow in-flight read.
+export function sharedUsage(load = loadUsage, now = Date.now) {
+  let sample, started, day, pending;
+  return () => {
+    const time = now();
+    const midnight = new Date(time).setHours(0, 0, 0, 0);
+    if (day === midnight && (pending || (time >= started && time - started < 5000)))
+      return sample;
+    const previous = pending && sample;
+    day = midnight;
+    started = time;
+    pending = true;
+    // A pre-midnight DSH scan must finish before requesting the new day's data.
+    const start = () => load();
+    const current = Promise.resolve(previous).then(start, start).finally(() => {
+      if (sample === current) pending = false;
+    });
+    sample = current;
+    return sample;
   };
 }
 
-export function usageTracker(storage, load = loadUsage) {
-  const refresh = usageRefresh(storage);
-  let agents = new Map(),
-    ledger,
-    dirty = false;
-  return async function update(projects, sessions, bots = { items: [] }) {
-    const { warn, value } = await refresh(async (stage) => {
-      stage("cache-read");
-      if (!ledger) {
-        const saved = (await storage.get("tokenUsage")) ?? [];
-        if (!Array.isArray(saved) || !saved.every(valid))
-          throw Error("无效用量缓存");
-        ledger = new Map(saved.map((r) => [r.thread, r]));
-      }
-      stage("usage");
-      const data = await load();
+export function usageTracker(load = loadUsage) {
+  let threads = new Map();
+  let warning = "", pending, lastSample;
+
+  async function update(sample) {
+    try {
+      const data = await sample;
       const rows = Array.isArray(data) ? data : data.rows;
-      stage("validation");
       if (!Array.isArray(rows) || !rows.every(valid))
         throw Error("无效用量数据");
-      const details = new Map();
-      for (const row of rows) {
-        const prev = ledger.get(row.thread);
-        if (
-          prev &&
-          prev.tokens >= row.tokens &&
-          prev.workspace === row.workspace &&
-          prev.session === row.session &&
-          prev.model === (row.model ?? null) &&
-          prev.provider === (row.provider ?? "Codex") &&
-          prev.coordinator === (row.coordinator ?? null)
-        )
-          continue;
-        ledger.set(row.thread, {
-          thread: row.thread,
-          model: row.model ?? null,
-          provider: row.provider ?? "Codex",
-          coordinator: row.coordinator ?? null,
-          session: row.session,
-          workspace: row.workspace,
-          tokens: Math.max(prev?.tokens ?? 0, row.tokens),
-        });
-        dirty = true;
+
+      // Only a partial read may need rows from the previous sample.
+      const next = new Map(rows.map(row => [row.thread, row]));
+      if (data.missing) {
+        for (const [id, row] of threads)
+          if (!next.has(id) && data.incomplete.includes(row.provider ?? "Codex"))
+            next.set(id, row);
       }
-      // Names and lifecycle state are display-only, separate from the usage ledger.
-      for (const row of rows) {
-        if (!row.state) continue;
-        const list = details.get(row.session) ?? [];
-        list.push({
-          name:
-            (typeof row.nickname === "string" && row.nickname.trim()) ||
-            "子智能体 " + (list.length + 1),
-          state: row.state,
-          tokens: ledger.get(row.thread).tokens,
-          ...(row.model ? { model: row.model } : {}),
-        });
-        details.set(row.session, list);
-      }
-      agents = details;
-      if (dirty) {
-        stage("cache-write");
-        await storage.set("tokenUsage", [...ledger.values()]);
-        dirty = false;
-      }
-      return data;
-    });
-    const warning = !warn
-      ? ""
-      : value?.missing
-        ? "部分 Token 来源读取失败，仅显示已知用量"
-        : "Token 统计更新失败，仅显示已知用量";
+      threads = next;
+      warning = data.missing ? "部分 Token 来源读取失败，仅显示已知用量" : "";
+    } catch {
+      warning = "Token 统计更新失败，仅显示已知用量";
+    }
+  }
+
+  function refreshTotals() {
+    if (pending) return pending;
+    const sample = load();
+    if (sample === lastSample) return;
+    lastSample = sample;
+    pending = update(sample).finally(() => { pending = null; });
+    return pending;
+  }
+
+  function apply(projects, bots = { items: [] }) {
     const totals = new Map(),
       chats = new Map();
     function include(map, key, row) {
       if (!map.has(key)) map.set(key, {});
       addUsage(map.get(key), row, row.tokens);
     }
-    const botSessions = new Set(bots.items.map((t) => sessions.get(t)));
-    for (const r of ledger?.values() ?? []) {
+    function applyChat(t) {
+      Object.assign(t, chats.get(t.sessionId) ?? { tokens: null });
+    }
+    const botSessions = new Set(bots.items.map(t => t.sessionId));
+    for (const r of threads.values()) {
       if (botSessions.has(r.session) || botSessions.has(r.coordinator))
         addUsage(bots, r, r.tokens);
       include(totals, r.workspace, r);
       include(chats, r.session, r);
+      if (r.state) {
+        const agents = chats.get(r.session).agents ??= [];
+        agents.push({
+          name: (typeof r.nickname === "string" && r.nickname.trim()) || "子智能体 " + (agents.length + 1),
+          state: r.state,
+          tokens: r.tokens,
+          ...(r.model ? { model: r.model } : {}),
+        });
+      }
       if (r.coordinator && r.coordinator !== r.session)
         include(chats, r.coordinator, r);
     }
     for (const p of projects) {
       for (const w of p.items) {
+        w.items.forEach(applyChat);
         Object.assign(w, totals.get(w.key) ?? { tokens: null });
         for (const part of w.parts ?? []) addUsage(p, part, part.tokens);
       }
     }
-    for (const [t, session] of sessions) {
-      Object.assign(t, chats.get(session) ?? { tokens: null });
-      if (agents.has(session)) t.agents = agents.get(session);
-    }
+    bots.items.forEach(applyChat);
     return warning;
-  };
+  }
+  return { refresh: refreshTotals, apply };
 }

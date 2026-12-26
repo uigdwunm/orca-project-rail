@@ -4,19 +4,20 @@ import { cpus, totalmem, homedir } from "node:os";
 import { open, statfs } from "node:fs/promises";
 import { resolve } from "node:path";
 
-import { addUsage, usageRefresh } from "./usage.mjs";
+import { addUsage } from "./usage.mjs";
 const run = promisify(execFile);
 async function command(file, ...args) {
   return (await run(file, args, { timeout: 2500 })).stdout.trim();
 }
 
-// Read backwards to the midnight baseline on first use, then only appended bytes.
-async function sampleThread(path, previous, day, now) {
+// Stop at the first usage event preceding every requested interval.
+async function sampleThread(path, previous, day, now, speedOnly) {
   const file = await open(path, "r");
   try {
     const { size, ino } = await file.stat();
     const prior =
-      previous?.ino === ino && previous.offset <= size ? previous : null;
+      previous?.ino === ino && previous.offset <= size && (speedOnly || !previous.speedOnly)
+        ? previous : null;
     const start = prior?.offset ?? 0;
     let pos = size,
       offset = size,
@@ -56,11 +57,12 @@ async function sampleThread(path, previous, day, now) {
         )
           throw Error("无效用量记录");
         samples.push({ time, total, out });
-        if (time < day && time <= now - 30000) break scan;
+        if (time <= now - 30000 && (speedOnly || time < day)) break scan;
       }
     }
     const state = {
       ino,
+      speedOnly,
       offset: endFound ? offset : start,
       total: prior?.total ?? 0,
       out: prior?.out ?? 0,
@@ -68,7 +70,7 @@ async function sampleThread(path, previous, day, now) {
       recent: prior?.recent.filter((s) => s.time > now - 30000) ?? [],
     };
     for (const s of samples.reverse()) {
-      if (s.time >= day) state.today += Math.max(0, s.total - state.total);
+      if (!speedOnly && s.time >= day) state.today += Math.max(0, s.total - state.total);
       if (s.time > now - 30000)
         state.recent.push({
           time: s.time,
@@ -104,6 +106,13 @@ export function tokenMeter(root = homedir() + "/.codex") {
         if (row.today) addUsage(total, row, row.today);
         continue;
       }
+      const speedOnly = Number.isSafeInteger(row.created) && row.created * 1000 >= day &&
+        row.created * 1000 <= now && Number.isSafeInteger(row.tokens) && row.tokens >= 0;
+      if (speedOnly) {
+        if (row.tokens) addUsage(total, row, row.tokens);
+        // SQLite timestamps have second precision. Keep the boundary second.
+        if (updated * 1000 < now - 31000) continue;
+      }
       let state = cache.get(thread);
       try {
         if (
@@ -112,14 +121,14 @@ export function tokenMeter(root = homedir() + "/.codex") {
           !path.endsWith(".jsonl")
         )
           throw Error("日志路径异常");
-        state = await sampleThread(path, state, day, now);
+        state = await sampleThread(path, state, day, now, speedOnly);
         cache.set(thread, state);
-      } catch (error) {
-        onError?.(error);
+      } catch {
+        onError?.(speedOnly);
         missing++;
       }
       if (state) {
-        if (state.today) addUsage(total, row, state.today);
+        if (!speedOnly && state.today) addUsage(total, row, state.today);
         for (const s of state.recent)
           if (s.time > now - 30000) output += s.delta;
       }
@@ -160,9 +169,8 @@ async function disk() {
   const s = await statfs("/System/Volumes/Data");
   return { total: s.blocks * s.bsize, free: s.bavail * s.bsize };
 }
-export function todayReader(load, storage) {
+export function todayReader(load) {
   const meter = tokenMeter();
-  const refresh = usageRefresh(storage);
   let previous, day;
   return async (now = Date.now()) => {
     const midnight = new Date(now).setHours(0, 0, 0, 0);
@@ -170,26 +178,30 @@ export function todayReader(load, storage) {
       previous = undefined;
       day = midnight;
     }
-    const { value, warn } = await refresh(async (stage) => {
+    try {
       const data = await load();
-      stage("codex-log");
-      let failure = data.failure;
-      const usage = await meter(data.rows, now, (error) => {
-        failure ??= { source: "codex-log", error };
+      let totalsComplete = !data.missing;
+      const usage = await meter(data.rows, now, speedOnly => {
+        if (!speedOnly) totalsComplete = false;
       });
-      return { usage, missing: usage.missing + data.missing, failure };
-    });
-    if (value && !value.missing) previous = value.usage;
-    const usage = previous ?? (warn ? value?.usage : null);
-    if (!usage && !warn) return null;
-    return { ...usage, missing: warn ? (value?.missing ?? 1) : 0 };
+      const missing = usage.missing + (data.missing ?? 0);
+      if (totalsComplete) previous = usage;
+      if (!missing) return usage;
+      // Keep a known total, but do not turn a failed first read into a zero.
+      const totals = previous ?? (usage.today ? usage : { today: null });
+      return { ...totals, speed: usage.speed || null, missing };
+    } catch {
+      return { today: null, ...previous, speed: null, missing: 1 };
+    }
   };
 }
 
-export function overviewReader(load, storage) {
-  let lastCpu, pending;
-  const today = todayReader(load, storage);
-  async function sample() {
+export function overviewReader(load) {
+  let lastCpu, pending, system, sampledAt;
+  const today = todayReader(load);
+  async function sampleSystem() {
+    const now = Date.now();
+    if (system && now >= sampledAt && now - sampledAt < 15000) return system;
     const cpu = cpuSample();
     const elapsed = cpu.total - lastCpu?.total;
     const loadPercent =
@@ -213,12 +225,12 @@ export function overviewReader(load, storage) {
         "-e",
         'ObjC.import("Foundation"); $.NSProcessInfo.processInfo.thermalState',
       ),
-      today(),
     ]);
-    const [mem, space, pressure, heat, usage] = values.map(
+    const [mem, space, pressure, heat] = values.map(
       (r) => r.value ?? null,
     );
-    return {
+    sampledAt = now;
+    system = {
       cpu: loadPercent,
       model: cpu.model,
       cores: cpu.cores,
@@ -227,8 +239,12 @@ export function overviewReader(load, storage) {
       pressure: pressure?.split("\n")[0] ?? null,
       swap: pressure?.match(/used =\s*([\d.]+[MG])/)?.[1] ?? null,
       heat,
-      usage,
     };
+    return system;
+  }
+  async function sample() {
+    const [metrics, usage] = await Promise.all([sampleSystem(), today()]);
+    return { ...metrics, usage };
   }
   return () =>
     (pending ??= sample().finally(() => {

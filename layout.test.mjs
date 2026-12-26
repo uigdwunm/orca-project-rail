@@ -36,7 +36,6 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
     if (method === "repo.list") return { repos };
     if (method === "worktree.ps") return { truncated, worktrees, hostScope };
     if (method === "session.tabs.listAll") return { snapshots };
-    if (method === "agentSession.conversationOutline") return { humanMessagesOnly: true, entries: [] };
     if (method === "ui.get") return { ui: {} };
     if (method === "agentSession.reveal") {
       const { sessionId } = input;
@@ -87,6 +86,8 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
         id: key => key === "bots" ? bots.id : key === "p" ? projects[0].id :
           projects[0].items.find(w => w.key === key).id,
         tree, document, chat: () => projects[0].items[0].items[0],
+        idCount: () => ids.size,
+        chatId: key => projects[0].items.find(w => w.key === key)?.items[0]?.id,
         order: () => projects.map(p => p.key),
         projectId: key => projects.find(p => p.key === key).id,
       })
@@ -133,6 +134,7 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
       },
       setHidden: hidden => (api.document.hidden = hidden),
       chat: api.chat, init: api.init, channel, connect, refresh: api.refresh,
+      idCount: api.idCount, chatId: api.chatId,
       async restart() { await dispose(); dispose = start(); },
       seedRecent: row => (saved.recentClosed = [row]),
       async restore() {
@@ -178,7 +180,7 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
   return connect();
 }
 
-test("工作区截断且消息时间不可用时，快照保留完整性标记和两项警告", async () => {
+test("工作区截断且无活动时间时，仅提示截断并保持标签顺序", async () => {
   const read = makeReader(async method => {
     if (method === "repo.list") return { repos: [{ id: "p" }] };
     if (method === "worktree.ps")
@@ -191,8 +193,8 @@ test("工作区截断且消息时间不可用时，快照保留完整性标记�
   });
   const result = await read();
   assert.equal(result.layoutComplete, false);
-  assert.match(result.warning, /截断/);
-  assert.equal(result.warning.match(/发送时间不可用/g)?.length, 1);
+  assert.equal(result.warning, "工作区列表被截断");
+  assert.deepEqual(result.projects[0].items[0].items.map(t => t.key), ["1", "2"]);
 });
 
 test("截断期间折叠和排序只改变可见项，缺失工作区保留原位置", async t => {
@@ -366,6 +368,7 @@ test("重复设置不反转，拒绝非布尔折叠和已失效的目标", async
 test("标签页尚未载入时恢复最近关闭的对话，临时展开目标项目与工作区", async () => {
   const p = panel();
   p.seedRecent({ project: "p", workspace: "a", session: "a", name: "A", closedAt: 10 });
+  await p.restart();
   await p.show(["a"], true, false, { missingFrame: "a" });
   await p.fold("a");
   await p.fold("p");
@@ -653,6 +656,7 @@ test("完整刷新时隐藏项目再显示，旧会话保留两级折叠", async
   const repo = { id: "p", displayName: "P" };
   const p = panel(undefined, [repo]);
   await p.show(["a"], true);
+  const original = p.chatId("a");
   await p.fold("a");
   await p.fold("p");
   repo.hiddenFromSidebar = true;
@@ -662,6 +666,7 @@ test("完整刷新时隐藏项目再显示，旧会话保留两级折叠", async
   repo.hiddenFromSidebar = false;
   t.mock.timers.tick(60001);
   await p.show(["a"], true);
+  assert.equal(p.chatId("a"), original);
   assert.deepEqual(p.displayed(), [false, true, ["a", true]]);
   await p.dispose();
 });
@@ -698,3 +703,36 @@ test("布局通知失败只记录操作和异常类型，确认仍成功", async
   assert.deepEqual(logs, [["布局通知失败（TypeError）"]]);
   await dispose();
 });
+
+test("截断和标签暂缺保留行标识，完整移除再出现时分配新标识", async () => {
+  const p = panel();
+  await p.show(["a"], true);
+  const original = p.chat().id;
+  await p.show([], false);
+  await p.show(["a"], true, false, { missingFrame: "a" });
+  await p.show(["a"], true);
+  assert.equal(p.chat().id, original);
+  await p.show([], true);
+  await p.show(["a"], true);
+  assert.notEqual(p.chat().id, original);
+  await p.dispose();
+});
+
+for (const mode of ["项目隐藏", "其他工作区缺少标签快照"]) {
+  test(mode + "时仍回收可见工作区的旧对话 ID", async t => {
+    const repos = [{ id: "p", displayName: "P" }];
+    if (mode === "项目隐藏") repos.push({ id: "hidden", hidden: true });
+    const p = panel(undefined, repos);
+    t.after(p.dispose);
+    await p.show(["a", "b"], true);
+    const initial = p.idCount(), retained = p.chatId("b");
+    for (let i = 0; i < 12; i++) {
+      await p.show(["a", "b"], true, false, {
+        tabId: "new-" + i, missingFrame: mode === "项目隐藏" ? undefined : "b",
+      });
+    }
+    assert.equal(p.idCount(), initial);
+    await p.show(["a", "b"], true);
+    assert.equal(p.chatId("b"), retained);
+  });
+}

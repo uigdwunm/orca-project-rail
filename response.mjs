@@ -7,6 +7,20 @@ import { sql } from "./usage.mjs";
 const root = homedir() + "/.codex";
 const windowBytes = 2 * 1024 * 1024;
 
+const toolStages = {
+  exec: "执行命令",
+  exec_command: "执行命令",
+  shell: "执行命令",
+  apply_patch: "编辑文件",
+  wait: "等待工具",
+  sleep: "定时等待",
+  spawn_agent: "启动子任务",
+  request_user_input_async: "请求确认",
+};
+function toolStage(name) {
+  return typeof name === "string" && Object.hasOwn(toolStages, name) ? toolStages[name] : "工具执行";
+}
+
 function consume(state, line) {
   if (!line.includes('"event_msg"') && !line.includes('"response_item"'))
     return;
@@ -38,20 +52,7 @@ function consume(state, line) {
   }
   if (type !== "response_item") return;
   if (["custom_tool_call", "function_call"].includes(p.type) && p.call_id) {
-    const stage = {
-      exec: "执行命令",
-      exec_command: "执行命令",
-      shell: "执行命令",
-      apply_patch: "编辑文件",
-      wait: "等待工具",
-      sleep: "定时等待",
-      spawn_agent: "启动子任务",
-      request_user_input_async: "请求确认",
-    };
-    state.tools.set(
-      p.call_id,
-      Object.hasOwn(stage, p.name) ? stage[p.name] : "工具执行",
-    );
+    state.tools.set(p.call_id, toolStage(p.name));
   } else if (
     ["custom_tool_call_output", "function_call_output"].includes(p.type)
   ) {
@@ -109,7 +110,7 @@ export async function readProgress(path, prior) {
   }
 }
 
-export function responseStats(state, data, retries, now, started = 0) {
+export function responseStats(state, data, retries, now, started = 0, toolName) {
   const { samples, tools, progress, output } = data;
   const last = samples[0];
   const sorted = samples.map((s) => s.ms).sort((a, b) => a - b);
@@ -119,26 +120,26 @@ export function responseStats(state, data, retries, now, started = 0) {
   const since = Math.max(started || 0, progress || 0);
   let status = "空闲",
     waiting = null,
-    alert = null,
     attempt = null;
   if (state === "run") {
-    if (tools.size && progress >= started)
+    if (tools?.size && progress >= started) {
       status = tools.size > 1 ? "并行工具" : tools.values().next().value;
-    else if (
+      if (status === "工具执行") status = toolStage(toolName);
+    } else if (
       retry?.time > now - 15000 &&
       retry.time > since &&
       retry.time > (last?.time ?? 0)
     ) {
-      status = alert = "刚重试";
+      status = "刚重试";
       attempt = retry.attempt;
     } else if (since > 0 && since <= now && since > (last?.time ?? 0)) {
       waiting = since;
       const age = now - since;
-      if (age >= 30000) status = alert = "疑似卡住";
+      if (age >= 30000) status = "疑似卡住";
       else if (age >= 10000) status = "响应较慢";
       else
         status =
-          output && progress >= started && age < 5000 ? output : "等待中";
+          output && progress >= started ? output : "等待中";
     } else status = "进行中";
   } else if (state === "monitoring") status = "后台运行";
   else if (state === "wait") status = "待确认";
@@ -149,10 +150,8 @@ export function responseStats(state, data, retries, now, started = 0) {
     status,
     trend: samples.map((s) => s.ms).reverse(),
     waiting,
-    alert,
     attempt,
     retries: recent?.length ?? null,
-    n,
     ms: last?.ms ?? null,
     time: last?.time ?? null,
     median: n ? (sorted[(n - 1) >> 1] + sorted[n >> 1]) / 2 : null,
@@ -196,65 +195,84 @@ export function responseMonitor(
   read = readProgress,
 ) {
   const cache = new Map();
-  return async (targets, now = Date.now()) => {
-    const live = new Set(targets.map((t) => t.session));
+  let pending;
+  function refresh(targets, now = Date.now()) {
+    const live = new Set(targets.map(t => t.session));
     for (const key of cache.keys()) if (!live.has(key)) cache.delete(key);
-    const due = targets.filter((t) => {
-      const prev = cache.get(t.session);
-      return (
-        !prev ||
-        prev.state !== t.state ||
-        prev.started !== t.started ||
-        ((t.state === "run" || prev.error || prev.finishing) &&
-          now - prev.checked >= 4500)
-      );
-    });
-    if (due.length) {
-      const rows = await lookup(due.map((t) => t.session));
-      const retries = await events(rows, now).catch(() => null);
-      for (const t of due) {
-        const row = rows.find((r) => r.session === t.session);
-        const prev = cache.get(t.session);
-        const entry = { state: t.state, started: t.started, checked: now };
-        cache.set(t.session, entry);
-        if (!row) continue;
-        try {
-          if (
-            typeof row.path !== "string" ||
-            !resolve(row.path).startsWith(root + "/") ||
-            !row.path.endsWith(".jsonl")
-          )
-            throw Error("Codex 日志路径异常");
-          entry.id = row.id;
-          entry.provider = row.provider;
-          entry.data = await read(
-            row.path,
-            prev?.id === row.id ? prev.data : null,
-          );
-          // Orca can report completion before the last JSONL event is flushed.
-          entry.finishing =
-            (t.state === "done" || t.state === "monitoring") &&
-            !prev?.finishing &&
-            entry.data.progress != null;
-          entry.retries = retries?.filter((r) => r.id === row.id) ?? null;
-        } catch {
-          entry.error = true;
-        }
+    const due = [];
+    for (const { session, state, started } of targets) {
+      let entry = cache.get(session);
+      if (!entry || entry.state !== state || entry.started !== started) {
+        // In-flight reads keep the old object and cannot publish into a new turn.
+        entry = { ...entry, state, started, changed: true };
+        cache.set(session, entry);
       }
+      if (pending || (now >= entry.checked && now - entry.checked < 4500)) continue;
+      if (state === "run" || entry.error || entry.finishing || entry.changed)
+        due.push({ session, entry });
     }
+    if (due.length)
+      pending = sample(due, now).finally(() => { pending = undefined; });
+    return pending;
+  }
+
+  async function sample(due, now) {
+    let rows;
+    try {
+      rows = await lookup(due.map(t => t.session));
+    } catch {
+      for (const { entry } of due) {
+        entry.checked = now;
+        entry.error = "对话关联数据暂不可用";
+        entry.data = undefined;
+      }
+      return;
+    }
+    const retries = await events(rows, now).catch(() => null);
+    for (const { session, entry } of due) {
+      if (cache.get(session) !== entry) continue;
+      const row = rows.find(r => r.session === session);
+      try {
+        let data;
+        if (row) {
+          if (typeof row.path !== "string" ||
+              !resolve(row.path).startsWith(root + "/") || !row.path.endsWith(".jsonl"))
+            throw Error("Codex 日志路径异常");
+          data = await read(row.path, entry.id === row.id ? entry.data : null);
+        }
+        // Completion can precede the final JSONL event. Recheck it once.
+        entry.finishing = (entry.state === "done" || entry.state === "monitoring") &&
+          !entry.finishing && data?.progress != null;
+        entry.id = row?.id;
+        entry.provider = row?.provider;
+        entry.data = data;
+        entry.retries = row && retries ? retries.filter(r => r.id === row.id) : null;
+        entry.error = undefined;
+        entry.changed = false;
+      } catch {
+        entry.data = undefined;
+        entry.error = "Codex 日志读取失败";
+      }
+      entry.checked = now;
+    }
+  }
+
+  function apply(targets, now = Date.now()) {
     let current = { status: "空闲", hint: "当前未选中对话" };
     for (const t of targets) {
       const entry = cache.get(t.session);
-      const result = entry?.data
-        ? responseStats(t.state, entry.data, entry.retries, now, t.started)
+      const stale = t.state === "run" && (entry?.changed || now - entry?.checked >= 10000);
+      // Until we have progress for this turn, only a fresh start can drive the timer.
+      const started = stale && now - t.started >= 5000 ? 0 : t.started;
+      const data = stale && entry.data ? { samples: entry.data.samples } : entry?.data;
+      const result = data
+        ? responseStats(t.state, data, stale ? null : entry.retries, now, started, t.toolName)
         : {
             status: "—",
-            hint: entry?.error
-              ? "Codex 日志读取失败"
-              : "仅支持已关联本地线程的 Codex 对话",
+            hint: entry?.error ?? (entry?.changed ? "正在读取响应信息" : "仅支持已关联本地线程的 Codex 对话"),
           };
-      if (t.state === "run" && entry?.data?.deltas) {
-        const output = entry.data.deltas.reduce((sum, d) =>
+      if (t.state === "run" && data?.deltas) {
+        const output = data.deltas.reduce((sum, d) =>
           d.time > now - 30000 && d.time <= now ? sum + d.count : sum, 0);
         if (output) result.speed = Math.round(output / 3) / 10;
       }
@@ -268,14 +286,13 @@ export function responseMonitor(
             : null);
         if (
           since > 0 &&
-          now - since >= 10000 &&
+          entry.checked - since >= 10000 &&
           ["custom", "openai"].includes(entry?.provider)
         )
           current.probeSince = since;
       }
-      if (result.alert) t.row.networkAlert = result.alert;
-      else delete t.row.networkAlert;
     }
     return current;
-  };
+  }
+  return { refresh, apply };
 }

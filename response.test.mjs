@@ -5,6 +5,13 @@ import { homedir, tmpdir } from "node:os";
 import { readProgress, responseMonitor, responseStats } from "./response.mjs";
 
 const now = Date.now();
+function sampledMonitor(...args) {
+  const monitor = responseMonitor(...args);
+  return async (targets, time) => {
+    await monitor.refresh(targets, time);
+    return monitor.apply(targets, time);
+  };
+}
 function line(type, time, extra = {}) {
   return (
     JSON.stringify({
@@ -33,7 +40,7 @@ test("首次取十轮，半行只入账一次，未变化复用缓存，截断�
   const first = await readProgress(path);
   const r = responseStats("done", first, [], now);
   assert.deepEqual(
-    [r.n, r.ms, r.median, r.p90, r.status],
+    [r.trend.length, r.ms, r.median, r.p90, r.status],
     [10, 5000, 2750, 4500, "较慢"],
   );
   assert.deepEqual(
@@ -76,7 +83,7 @@ test("并行工具全部返回后重新计时，输出清除重试，等待确�
     [30000, "疑似卡住"],
   ])
     assert.equal(responseStats("run", data, [], now + delay).status, status);
-  assert.equal(responseStats("wait", data, [], now + 40000).alert, null);
+  assert.equal(responseStats("wait", data, [], now + 40000).status, "待确认");
   const retries = [{ time: now + 100, attempt: 3 }];
   assert.equal(responseStats("run", data, retries, now + 200).attempt, 3);
   await appendFile(path, line("message", now + 300, { role: "assistant" }));
@@ -87,7 +94,7 @@ test("并行工具全部返回后重新计时，输出清除重试，等待确�
 
 test("批量采样隔离前后台，完成后不再查询，切换后不串状态", async () => {
   let batches = [];
-  const monitor = responseMonitor(
+  const monitor = sampledMonitor(
     async (ids) => {
       batches.push(ids);
       return ids.map((id) => ({
@@ -107,20 +114,19 @@ test("批量采样隔离前后台，完成后不再查询，切换后不串状�
   const a = { session: "a", state: "done", row: { active: true } };
   const b = { session: "b", state: "run", row: { active: false } };
   assert.equal((await monitor([a, b], now)).status, "空闲");
-  assert.equal(b.row.networkAlert, "刚重试");
+  assert.equal(b.row.response.status, "刚重试");
   b.row = { active: true };
   assert.equal((await monitor([b], now + 100)).attempt, 2);
-  assert.equal((await monitor([b], now + 16000)).alert, "疑似卡住");
+  assert.equal((await monitor([b], now + 16000)).status, "疑似卡住");
   b.state = "done";
-  assert.equal((await monitor([b], now + 17000)).alert, null);
-  assert.equal(b.row.networkAlert, undefined);
+  assert.equal((await monitor([b], now + 17000)).status, "空闲");
   await monitor([b], now + 40000);
   assert.deepEqual(batches, [["a", "b"], ["b"], ["b"]]);
 });
 
 test("完成通知早于日志时补读一次，重试日志不可用不影响首 Token", async () => {
   let reads = 0;
-  const monitor = responseMonitor(
+  const monitor = sampledMonitor(
     async () => [
       { session: "a", id: "a", path: homedir() + "/.codex/a.jsonl" },
     ],
@@ -176,7 +182,7 @@ test("每条对话只显示自己主线程近 30 秒的输出速度，读增量�
     payload: { type: "token_count", info: { total_token_usage: { output_tokens } } },
   }) + "\n";
   await writeFile(path, count(now - 60000, 1000) + count(now - 1000, 1300));
-  const monitor = responseMonitor(
+  const monitor = sampledMonitor(
     async ids => ids.map(id => ({ id, session: id, path: homedir() + "/.codex/" + id + ".jsonl" })),
     async () => [],
     (file, prior) => file.endsWith("b.jsonl") ? readProgress(path, prior) :
@@ -193,4 +199,118 @@ test("每条对话只显示自己主线程近 30 秒的输出速度，读增量�
   assert.equal(b.row.response.speed, 12);
   await monitor([a,b], now + 35000);
   assert.equal(b.row.response.speed, undefined);
+});
+
+test("状态连发即时更新，采样间隔内不重复读，不沿用上轮告警或探测", async () => {
+  let lookups = 0, retries = 0, reads = 0;
+  const monitor = sampledMonitor(
+    async () => {
+      lookups++;
+      return [{ session: "a", id: "a", provider: "openai", path: homedir() + "/.codex/a.jsonl" }];
+    },
+    async () => { retries++; return []; },
+    async () => ({
+      samples: [{ time: now - 90000, ms: 1000 }],
+      progress: ++reads === 1 ? now - 40000 : null, tools: new Map(),
+    }),
+  );
+  const t = { session: "a", state: "run", started: now - 60000, row: { active: true } };
+  assert.equal((await monitor([t], now)).probeSince, now - 40000);
+  for (const [state, label] of [["wait", "待确认"], ["monitoring", "后台运行"], ["fail", "未完成"]]) {
+    t.state = state;
+    const r = await monitor([t], now + 100);
+    assert.equal(r.status, label);
+    assert.equal(r.probeSince, undefined);
+  }
+  t.state = "run";
+  const old = await monitor([t], now + 150);
+  assert.equal(old.waiting, null);
+  assert.equal(old.status, "进行中");
+  assert.equal(old.probeSince, undefined);
+  t.started = now + 200;
+  const resumed = await monitor([t], now + 300);
+  assert.equal(resumed.waiting, t.started);
+  assert.equal(resumed.probeSince, undefined);
+  assert.deepEqual([lookups, retries, reads], [1, 1, 1]);
+  t.state = "done";
+  await monitor([t], now + 5000);
+  await monitor([t], now + 10000);
+  assert.deepEqual([lookups, retries, reads], [2, 2, 2]);
+});
+
+test("原生工具名仅补充执行中的未知工具，保留并行判断，不泄露名称", () => {
+  const data = { samples: [], tools: new Map([["a", "工具执行"]]), progress: now - 40000 };
+  const status = name => responseStats("run", data, [], now, 0, name).status;
+  assert.equal(status("shell"), "执行命令");
+  assert.equal(status("private"), "工具执行");
+  data.tools.set("b", "编辑文件");
+  assert.equal(status("shell"), "并行工具");
+  data.tools.delete("a");
+  assert.equal(status("shell"), "编辑文件");
+  data.tools.clear();
+  assert.equal(status("shell"), "疑似卡住");
+});
+
+test("无开始时间的短回合不沿用旧卡顿，回到完成状态也会补读", async () => {
+  let reads = 0;
+  const monitor = sampledMonitor(
+    async () => [{ session: "a", id: "a", provider: "openai", path: homedir() + "/.codex/a.jsonl" }],
+    async () => [],
+    async () => ({
+      samples: [{ time: now - 60000, ms: ++reads * 1000 }],
+      tools: new Map(), progress: null,
+    }),
+  );
+  const t = { session: "a", state: "done", row: { active: true } };
+  assert.equal((await monitor([t], now)).ms, 1000);
+  t.state = "run";
+  assert.equal((await monitor([t], now + 500)).probeSince, undefined);
+  t.state = "done";
+  assert.equal((await monitor([t], now + 700)).ms, 1000);
+  assert.equal((await monitor([t], now + 5000)).ms, 2000);
+});
+
+test("慢采样不靠旧进展触发探测，切换和重开后丢弃旧结果", async () => {
+  const gate = Promise.withResolvers();
+  let reads = 0;
+  const monitor = responseMonitor(
+    async ids => ids.map(id => ({ session: id, id, provider: "openai", path: homedir() + "/.codex/" + id + ".jsonl" })),
+    async () => [],
+    async () => {
+      if (++reads === 2) await gate.promise;
+      return { samples: [], tools: new Map(), progress: now - 7000, output: "已输出" };
+    },
+  );
+  const a = { session: "a", state: "run", row: { active: true } };
+  await monitor.refresh([a], now);
+  const pending = monitor.refresh([a], now + 5000);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(reads, 2);
+  assert.equal(monitor.apply([a], now + 5000).probeSince, undefined);
+  assert.equal(monitor.apply([a], now + 30000).waiting, null);
+  const b = { session: "b", state: "run", row: { active: true } };
+  monitor.refresh([b], now + 31000);
+  assert.equal(monitor.apply([b], now + 31000).probeSince, undefined);
+  monitor.refresh([a], now + 32000);
+  gate.resolve();
+  await pending;
+  assert.equal(monitor.apply([a], now + 32000).probeSince, undefined);
+  assert.equal(reads, 2);
+});
+
+test("后台线程查询失败时不阻塞，下一轮恢复后显示最近输出", async () => {
+  let attempts = 0;
+  const monitor = responseMonitor(
+    async () => {
+      if (++attempts === 1) throw Error("offline");
+      return [{ session: "a", id: "a", path: homedir() + "/.codex/a.jsonl" }];
+    },
+    async () => [],
+    async () => ({ samples: [], tools: new Map(), progress: now + 4500, output: "已输出" }),
+  );
+  const targets = [{ session: "a", state: "run", row: { active: true } }];
+  await monitor.refresh(targets, now);
+  assert.match(monitor.apply(targets, now).hint, /暂不可用/);
+  await monitor.refresh(targets, now + 5000);
+  assert.equal(monitor.apply(targets, now + 10000).status, "已输出");
 });

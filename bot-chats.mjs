@@ -1,111 +1,197 @@
-// Orca may finish a bot run without ever creating a tab. Only keep IDs
-// in storage. Never persist the prompt or reply returned by bots.chats.
+import { createStorageWriter } from "./storage-writer.mjs";
+
 const publicationWindow = 60_000;
 const activeStateLifetime = 5 * 60_000;
 const activeStates = new Set(["working", "blocked", "waiting", "permission", "unconfirmed"]);
 const terminalStates = new Set(["done", "failed", "interrupted"]);
 
-export function backgroundChats(call, storage, now = Date.now) {
-  const cache = new Map();
-  let owners, checked = -Infinity;
+function chatRows(chats) {
+  const rows = new Map();
+  for (const chat of chats) {
+    if (typeof chat?.id !== "string" || !chat.id || !Number.isFinite(chat.lastActivityAt))
+      throw Error("Bot 对话信息无效");
+    if (!chat.home && !chat.closed)
+      rows.set(chat.id, { title: chat.title, time: chat.lastActivityAt });
+  }
+  return rows;
+}
 
-  async function save(entry, known, pending) {
-    const value = { known: [...known], pending: [...pending] };
-    if (JSON.stringify(value) !== JSON.stringify(entry.saved))
-      await storage.set(entry.key, value);
-    entry.saved = value;
+// Only known and pending IDs go to storage. Titles and event metadata stay in memory.
+function save(entry) {
+  entry.writer.save({ known: [...entry.rows.keys()], pending: [...entry.pending] });
+}
+
+function updateStates(entry, events, time) {
+  for (const [id, event] of entry.states) {
+    const age = time - event.receivedAt;
+    if (entry.open.has(id) || (!entry.rows?.has(id) && age >= publicationWindow) ||
+        (activeStates.has(event.state) && age >= activeStateLifetime))
+      entry.states.delete(id);
+  }
+  for (const e of events) {
+    if (typeof e.id !== "string" || !e.id ||
+        !(activeStates.has(e.state) || terminalStates.has(e.state))) continue;
+    const receivedAt = Number.isFinite(e.receivedAt) ? Math.min(time, e.receivedAt) : time;
+    if (receivedAt < entry.states.get(e.id)?.receivedAt) continue;
+    if (activeStates.has(e.state) && time - receivedAt >= activeStateLifetime) continue;
+    const stateStartedAt = Number.isFinite(e.stateStartedAt) && e.stateStartedAt > 0
+      ? e.stateStartedAt : undefined;
+    entry.states.set(e.id, { state: e.state, receivedAt, stateStartedAt });
+  }
+}
+
+export function backgroundChats(call, storage, now = Date.now, notify = () => {}, warn = () => {}) {
+  const cache = new Map(), queued = new Set();
+  let owners, checking, checked = -Infinity, active = 0, disposed = false;
+
+  async function ownerFor(workspace) {
+    // One successful listing covers missing owners until the next panel poll.
+    const ttl = owners?.has(workspace) ? 60000 : 4500;
+    if (!owners || now() - checked >= ttl) {
+      checking ??= Promise.resolve(call("bots.list", {})).then(({ bots }) => {
+        owners = new Map(bots.map(b => ["folder:" + b.folderWorkspaceId, b.id]));
+        checked = now();
+      }).finally(() => { checking = undefined; });
+      await checking;
+    }
+    return owners.get(workspace);
   }
 
-  async function list(w, tabs, events, resume, warn) {
-    const workspace = w.worktreeId;
-    if (!owners || now() - checked >= 60000 || !owners.has(workspace)) {
-      const { bots } = await call("bots.list", {});
-      owners = new Map(bots.map(b => ["folder:" + b.folderWorkspaceId, b.id]));
-      checked = now();
+  async function refresh(entry) {
+    const botId = await ownerFor(entry.workspace);
+    if (disposed) return;
+    if (entry.botId && entry.botId !== botId) {
+      // A reused folder must never write the new owner's IDs to the old key.
+      const hadRows = entry.pending.size > 0;
+      void entry.writer?.dispose();
+      entry.writer = entry.rows = undefined;
+      entry.pending.clear();
+      entry.states.clear();
+      if (hadRows) notify();
     }
-    const botId = owners.get(workspace);
-    if (!botId) return [];
-    let entry = cache.get(botId);
-    if (!entry) {
-      const key = "botChats-" + botId;
-      const saved = await storage.get(key);
+    entry.botId = botId;
+    if (!botId) return;
+    const key = "botChats-" + botId;
+    let saved;
+    if (!entry.rows) {
+      saved = await storage.get(key);
       if (saved != null && ![saved.known, saved.pending].every(
         ids => Array.isArray(ids) && ids.every(id => typeof id === "string"),
       )) throw Error("Bot 对话记录无效");
-      entry = { key, saved, updated: -Infinity, states: new Map() };
-      cache.set(botId, entry);
+    }
+    if (disposed) return;
+    const { chats } = await call("bots.chats", { botId, excludeWorkers: true });
+    if (disposed) return;
+    const rows = chatRows(chats);
+    // Merge against the latest native tabs and dismissals, not the state at
+    // request start. The first successful discovery establishes the baseline.
+    const known = entry.rows ?? (saved && new Set(saved.known));
+    const pending = new Set(entry.rows ? entry.pending : saved?.pending);
+    for (const id of pending) if (!rows.has(id) || entry.open.has(id)) pending.delete(id);
+    for (const id of rows.keys())
+      if (known && !known.has(id) && !entry.open.has(id)) pending.add(id);
+
+    const changed = pending.size !== entry.pending.size || [...pending].some(id =>
+      !entry.pending.has(id) || rows.get(id).title !== entry.rows.get(id).title ||
+      rows.get(id).time !== entry.rows.get(id).time);
+    const dirty = !known || known.size !== rows.size || [...rows.keys()].some(id => !known.has(id))
+      || pending.size !== (entry.rows ? entry.pending.size : saved?.pending.length);
+    entry.rows = rows;
+    entry.pending = pending;
+    entry.writer ??= createStorageWriter(value => storage.set(key, value), "Bot 对话记录尚未保存", warn);
+    for (const id of entry.states.keys())
+      if (!pending.has(id) && (known?.has(id) || rows.has(id))) entry.states.delete(id);
+    if (dirty) save(entry);
+    return changed;
+  }
+
+  // The panel's existing poll and events drive discovery. No independent timer.
+  function pump() {
+    while (!disposed && active < 3 && queued.size) {
+      const entry = queued.values().next().value;
+      queued.delete(entry);
+      active++;
+      entry.busy = true;
+      refresh(entry).then(changed => {
+        const recovered = entry.error;
+        entry.error = undefined;
+        if (!disposed && (changed || recovered)) notify();
+      }, error => {
+        if (!disposed && !entry.error) {
+          entry.error = error;
+          notify();
+        }
+      }).finally(() => {
+        active--;
+        entry.busy = false;
+        pump();
+      });
+    }
+  }
+
+  function list(w, tabs, events, resume, report, { navigation, poll } = {}) {
+    const workspace = w.worktreeId;
+    let entry = cache.get(workspace);
+    if (!entry) {
+      if (navigation) return [];
+      entry = { workspace, pending: new Set(), states: new Map() };
+      cache.set(workspace, entry);
+      poll = true;
     }
     const open = new Set(tabs.map(t => t.sessionId));
-    const changes = events.filter(e => e?.workspace === workspace && !open.has(e.id));
-    // A notification can precede bots.chats, including during a failed refresh.
     const time = now();
-    for (const [id, event] of entry.states) {
-      const age = time - event.receivedAt;
-      if (open.has(id) || (!entry.rows?.has(id) && age >= publicationWindow) ||
-          (activeStates.has(event.state) && age >= activeStateLifetime))
-        entry.states.delete(id);
-    }
-    for (const e of changes) {
-      if (typeof e.id !== "string" || !e.id ||
-          !(activeStates.has(e.state) || terminalStates.has(e.state))) continue;
-      const receivedAt = Number.isFinite(e.receivedAt) ? Math.min(time, e.receivedAt) : time;
-      if (receivedAt < entry.states.get(e.id)?.receivedAt) continue;
-      if (activeStates.has(e.state) && time - receivedAt >= activeStateLifetime) continue;
-      const stateStartedAt = Number.isFinite(e.stateStartedAt) && e.stateStartedAt > 0
-        ? e.stateStartedAt : undefined;
-      entry.states.set(e.id, { state: e.state, receivedAt, stateStartedAt });
-    }
-    if (resume || changes.length || now() - entry.updated >= 60000 || entry.retry) {
-      try {
-        const { chats } = await call("bots.chats", { botId, excludeWorkers: true });
-        const rows = new Map();
-        for (const chat of chats) {
-          if (!chat?.id || typeof chat.id !== "string" || !Number.isFinite(chat.lastActivityAt))
-            throw Error("Bot 对话信息无效");
-          if (!chat.home && !chat.closed)
-            rows.set(chat.id, { title: chat.title, time: chat.lastActivityAt });
-        }
-        entry.rows = rows;
-        entry.updated = now();
-        // A status notification may precede publication of the new chat.
-        entry.retry = changes.some(e => !rows.has(e.id) && !open.has(e.id));
-      } catch (error) {
-        entry.retry = true;
-        if (!entry.rows) throw error;
-        warn(error);
+    if (!navigation) {
+      entry.open = open;
+      const changes = events.filter(e => e?.workspace === workspace && !open.has(e.id));
+      updateStates(entry, changes, time);
+      let removed = false;
+      for (const id of open) if (entry.pending.delete(id)) removed = true;
+      if (removed) save(entry);
+      if (!entry.busy && (poll || resume || changes.length)) {
+        queued.add(entry);
+        pump();
       }
+      const saveWarning = entry.writer?.warning;
+      if (entry.error || saveWarning) report(entry.error, saveWarning);
     }
-    const known = new Set(entry.saved?.known);
-    const pending = new Set(entry.saved?.pending);
     const result = [];
-    for (const [id, row] of entry.rows) {
-      if (open.has(id)) pending.delete(id);
-      else if (entry.saved && !known.has(id)) pending.add(id);
-      if (!pending.has(id)) continue;
+    for (const id of entry.pending) {
+      if (open.has(id)) continue;
+      const row = entry.rows.get(id);
       const live = w.agents.find(a => a.paneKey?.startsWith("structured-agent-session-" + id + ":"));
+      // A completed live agent may disappear before another event arrives.
+      if (live && !navigation) {
+        entry.states.set(id, {
+          state: ["failure", "failed"].includes(live.mainAgent?.outcome) ? "failed" : live.state,
+          stateStartedAt: live.stateStartedAt ?? live.mainAgent?.stateStartedAt,
+          receivedAt: time,
+        });
+      }
       const event = entry.states.get(id);
+      const expired = activeStates.has(event?.state) && time - event.receivedAt >= activeStateLifetime;
       result.push({
         type: "agent-session", id: "agent-session:" + id, sessionId: id,
         title: row.title, background: true, time: row.time,
         chatStatus: live ?? {
-          state: event?.state ?? "done",
+          state: expired ? "done" : event?.state ?? "done",
           stateStartedAt: event?.stateStartedAt ?? row.time,
         },
       });
     }
-    for (const id of pending) if (!entry.rows.has(id)) pending.delete(id);
-    for (const id of entry.states.keys()) {
-      if (!pending.has(id) && (known.has(id) || entry.rows.has(id))) entry.states.delete(id);
-    }
-    await save(entry, entry.rows.keys(), pending);
     return result;
   }
 
-  async function dismiss(workspace, id) {
-    const entry = cache.get(owners?.get(workspace));
-    if (!entry?.saved?.pending.includes(id)) throw Error("后台对话已变更，请刷新");
-    await save(entry, entry.saved.known, entry.saved.pending.filter(x => x !== id));
+  function dismiss(workspace, id) {
+    const entry = cache.get(workspace);
+    if (!entry?.pending.delete(id)) throw Error("后台对话已变更，请刷新");
     entry.states.delete(id);
+    save(entry);
   }
-  return { list, dismiss };
+
+  function dispose() {
+    disposed = true;
+    queued.clear();
+    return Promise.all([...cache.values()].map(entry => entry.writer?.dispose()));
+  }
+  return { list, dismiss, dispose, owner: workspace => owners?.get(workspace) };
 }

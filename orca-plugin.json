@@ -3,7 +3,7 @@
   "id": "project-rail",
   "name": "Project Rail",
   "version": "0.1.0",
-  "description": "项目、工作区和原生对话导航。通过本机 Orca Runtime 读取会话状态、用户消息时间并切换和关闭标签页。",
+  "description": "项目、工作区和原生对话导航。通过本机 Orca Runtime 读取会话状态、原生活动时间并切换和关闭标签页。",
   "engines": { "orca": ">=1.4.316" },
   "execution": "trusted-worker",
   "main": "worker.mjs",
