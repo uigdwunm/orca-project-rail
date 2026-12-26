@@ -230,3 +230,129 @@ test("退出时等待旧写入并尝试保存最新结果，即使失败也不�
   await tick(30000);
   assert.equal(writes.length, 2);
 });
+
+test("读取失败期间仅折叠 B，恢复后首次写入失败仍可重载原顺序和折叠", async t => {
+  const tick = clock(t);
+  let reads = 0, writes = 0, saved = { version: 2, projectOrder: ["c", "a", "b"], bots: { folded: true } };
+  const layout = createLayout({
+    get() {
+      if (++reads <= 5) throw Error("private");
+      return saved;
+    },
+    set(_, value) {
+      if (++writes === 1) throw Error("offline");
+      saved = value;
+    },
+  });
+  const list = () => ({ projects: ["a", "b", "c"].map(key => ({ key, items: [] })), bots: {}, layoutComplete: true });
+  await layout.initialize();
+  layout.apply(list());
+  assert.ok(layout.dispatch({ type: "setProjectFold", projectId: "b", folded: true }).ok);
+  assert.equal(layout.apply(list(), { navigation: true }).projects[1].fold, true);
+  for (const [index, delay] of [1000, 3000, 10000, 30000, 30000].entries()) {
+    await tick(delay - 1);
+    assert.equal(reads, index + 1);
+    if (index) assert.match(layout.apply(list()).warning, /未保存/);
+    await tick(1);
+    assert.equal(writes, 0);
+  }
+  assert.equal(layout.apply(list()).warning, undefined);
+  await tick(300);
+  await tick(1000);
+  assert.equal(writes, 2);
+  await layout.dispose();
+  const reload = createLayout(storage({ layoutV2: saved }));
+  await reload.initialize();
+  const result = reload.apply(list());
+  assert.deepEqual(result.projects.map(p => [p.key, p.fold]), [["c", false], ["a", false], ["b", true]]);
+  assert.equal(result.bots.fold, true);
+  await reload.dispose();
+});
+
+test("挂起期间移动和折叠后截断，延迟恢复保留缺席项位置及首次发现顺序", async t => {
+  const tick = clock(t);
+  let resolve, saved;
+  const layout = createLayout({
+    get: () => new Promise(done => { resolve = done; }),
+    set: (_, value) => { saved = value; },
+  });
+  const ready = layout.initialize();
+  const list = keys => ({ bots: {}, projects: [{ key: "p", items: keys.map(key => ({ key })) }] });
+  layout.apply(list(["x", "y", "z", "a"]));
+  const move = { type: "move", level: "workspace", projectId: "p", id: "a", beforeId: "x",
+    visibleIds: ["x", "y", "z", "a"] };
+  assert.ok(layout.dispatch(move).ok);
+  assert.ok(layout.dispatch({ type: "setWorkspaceFold", projectId: "p", workspaceId: "y", folded: true }).ok);
+  assert.ok(layout.dispatch({ ...move, id: "z", beforeId: "a" }).ok);
+  layout.apply(list(["a", "x"]));
+  await tick(1000);
+  assert.equal(saved, undefined);
+  resolve({ version: 2, projects: { p: { workspaceOrder: ["y", "hidden", "x"] } } });
+  await ready;
+  await layout.dispose();
+  assert.deepEqual(saved.projects.p.workspaceOrder, ["y", "hidden", "z", "a", "x"]);
+  assert.equal(saved.projects.p.workspaces.y.folded, true);
+});
+
+test("完整清单确认删除后再截断，只重放目标与参照仍有效的移动", async () => {
+  let resolve, saved;
+  const layout = createLayout({
+    get: () => new Promise(done => { resolve = done; }),
+    set: (_, value) => { saved = value; },
+  });
+  const ready = layout.initialize();
+  const list = keys => ({ bots: {}, layoutComplete: true, projects: keys.map(key => ({ key, items: [] })) });
+  const visibleIds = ["a", "b", "c", "d"];
+  layout.apply(list(visibleIds));
+  for (const [id, beforeId] of [["c", "a"], ["a", "d"], ["d", "b"]])
+    assert.ok(layout.dispatch({ type: "move", level: "project", visibleIds, id, beforeId }).ok);
+  layout.apply(list(["a", "b", "c"]));
+  layout.apply({ ...list(["b"]), layoutComplete: false });
+  resolve({ version: 2, projectOrder: ["a", "b", "d", "c", "gone"] });
+  await ready;
+  assert.equal(layout.dispatch({ type: "setProjectFold", projectId: "a", folded: true }).ok, false);
+  await layout.dispose();
+  assert.deepEqual(saved.projectOrder, ["c", "a", "b"]);
+});
+
+test("读取一直挂起时仍可重试，恢复到高版本后忽略迟到的默认值", async t => {
+  const tick = clock(t);
+  let release, reads = 0, writes = 0;
+  const layout = createLayout({
+    get(key) {
+      if (++reads === 1) return new Promise(done => { release = done; });
+      if (key === "layoutV2") return { version: 9 };
+    },
+    set() { writes++; },
+  });
+  const first = layout.initialize();
+  layout.apply(snapshot());
+  assert.ok(layout.dispatch({ type: "setBotsFold", folded: true }).ok);
+  await tick(10000);
+  await tick(1000);
+  assert.match(layout.apply(snapshot()).warning, /版本/);
+  release({ version: 2, bots: { folded: false } });
+  await first;
+  assert.equal(layout.apply(snapshot()).bots.fold, true);
+  await layout.dispose();
+  assert.equal(writes, 0);
+});
+
+test("重复初始化共用读取，退出后即使延迟返回也不写入或重试", async t => {
+  const tick = clock(t);
+  let release, reads = 0, writes = 0;
+  const delayed = new Promise(done => { release = done; });
+  const layout = createLayout({
+    get() { reads++; return delayed; },
+    set() { writes++; },
+  });
+  const attempts = [layout.initialize(), layout.initialize()];
+  layout.apply(snapshot());
+  layout.dispatch({ type: "setBotsFold", folded: true });
+  await layout.dispose();
+  release({ version: 2, projectOrder: ["b", "a"] });
+  await Promise.all(attempts);
+  await tick(30000);
+  assert.equal(reads, 1);
+  assert.equal(writes, 0);
+});
