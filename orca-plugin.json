@@ -9,6 +9,20 @@
   "main": "worker.mjs",
   "pluginApi": 1,
   "contributes": {
+    "commands": [
+      {
+        "id": "nextUnread",
+        "title": "项目导航：按优先级切换对话",
+        "when": "global",
+        "replaces": "worktree.history.forward"
+      },
+      {
+        "id": "previousChat",
+        "title": "项目导航：返回上一个对话",
+        "when": "global",
+        "replaces": "worktree.history.back"
+      }
+    ],
     "panels": [
       {
         "id": "rail",

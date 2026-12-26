@@ -14,14 +14,12 @@
     --paper: var(--orca-card, #fff);
   }
   aside {
-    background: color-mix(
+    --rail-bg: color-mix(
       in srgb,
       var(--orca-muted, #edf0f5) 86%,
       var(--orca-background, #fff)
     );
-    padding: 16px;
-    border-radius: var(--orca-radius, 14px);
-    min-width: 0;
+    background: var(--rail-bg);
   }
   header,
   .head,
@@ -36,7 +34,7 @@
     letter-spacing: 0.02em;
     font-weight: 650;
     justify-content: space-between;
-    margin: 0 2px 12px;
+    padding: 8px 12px;
   }
   button {
     color: inherit;
@@ -123,18 +121,26 @@
   .open > .arrow {
     transform: rotate(90deg);
   }
-  .workspace {
-    padding: 1px 0;
+  .more {
+    width: 100%;
+    height: 26px;
+    font-size: 12px;
+    color: var(--ink);
   }
-  .workspace + .workspace {
-    margin-top: 5px;
-    border-top: 1px solid var(--line);
-    padding-top: 5px;
+  .workspace {
+    padding: 0 5px 6px;
   }
   .workspace .head {
-    padding-left: 11px;
-    height: 32px;
+    padding: 0 5px;
+    margin: 4px 0;
+    height: 30px;
+    border-radius: 6px;
+    background: color-mix(in srgb, var(--ink) 7%, transparent);
     color: var(--ink);
+  }
+  .workspace .head .tokens {
+    font-size: 11px;
+    font-weight: 400;
   }
   .workspace .toggle {
     flex: none;
@@ -144,8 +150,8 @@
     flex: 1;
     justify-content: flex-start;
     height: 100%;
-    font-size: 13px;
-    font-weight: 550;
+    font-size: 12px;
+    font-weight: 500;
     gap: 6px;
     padding: 0 3px;
   }
@@ -158,44 +164,294 @@
     text-overflow: ellipsis;
     text-align: left;
   }
+  .chat-slot {
+    display: flex;
+    align-items: center;
+    height: 36px;
+    margin-left: 15px;
+    border-left: 1px solid var(--line);
+    padding-left: 6px;
+  }
+  .chat-slot.task, .task .entry .chat {
+    height: 26px;
+  }
+  .task .entry .chat {
+    grid-template-columns: 13px 6px minmax(0, 1fr);
+    gap: 7px;
+    padding-left: 23px;
+    font-size: 12px;
+    font-weight: 400;
+    color: var(--ink);
+  }
+  .task .turn { width: 13px; height: 13px; }
+  .task .dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    background: #989da6;
+  }
+  .task [data-state="run"] .dot, .task [data-state="monitoring"] .dot { background: var(--blue); }
+  .task [data-state="wait"] .dot { background: #e39822; }
+  .task [data-state="fail"] .dot { background: #dd5353; }
+  .task [data-state="read"] .cut { opacity: .78; }
+  .task .entry:is(.active, :hover) .chat,
+  .task .entry .chat:is([data-state="wait"], [data-state="fail"]) { color: inherit; }
+  .chat-slot.tracked {
+    height: 52px;
+  }
+  .edge {
+    position: fixed;
+    left: 0;
+    right: 0;
+    z-index: 2;
+    overflow-y: auto;
+    background: var(--paper);
+    color: var(--orca-card-foreground, #20232a);
+    box-shadow: 0 1px var(--line), 0 4px 10px #0000000a;
+  }
+  #lower {
+    bottom: 0;
+    box-shadow: 0 -1px var(--line), 0 -4px 10px #0000000a;
+  }
+  .edge:empty,
+  .edge .agents-toggle,
+  .edge .bot-label,
+  .chat-slot .origin,
+  .chat-slot .chat > .arrow {
+    display: none;
+  }
+  .edge .entry {
+    border-radius: 0;
+  }
+  .edge .entry.active {
+    position: sticky;
+    top: 0;
+    bottom: 0;
+    z-index: 1;
+  }
+  .edge .entry.task .chat {
+    grid-template-columns: 13px 6px minmax(0, 1fr) 12px;
+  }
+  .edge .entry.task .arrow { grid-column: 4; }
+  .edge .entry + .entry {
+    box-shadow: inset 0 1px var(--line);
+  }
+  .edge .entry .chat {
+    height: var(--edge-height);
+    padding: 0 12px;
+    grid-template-columns: 15px minmax(0, 1fr) 12px;
+    align-content: center;
+  }
+  .edge .entry .chat:has(.sig + .sig) {
+    padding-left: 26px;
+  }
+  .edge .details {
+    grid-area: 2 / 2 / 3 / -1;
+    gap: 10px;
+  }
+  .edge .origin {
+    flex: 1;
+    min-width: min(40px, 22%);
+    font-weight: 400;
+  }
+  .edge .arrow {
+    grid-area: 1 / 3;
+    width: 12px;
+    transform: rotate(-90deg);
+  }
+  #lower .arrow {
+    transform: rotate(90deg);
+  }
   .entry {
+    width: 100%;
     border-radius: 7px;
-    margin: 2px 0;
     position: relative;
   }
+  .agents-toggle {
+    position: absolute;
+    left: -18px;
+    background: var(--paper);
+    width: 22px;
+    height: 24px;
+  }
+  .agents-toggle[hidden] {
+    display: none;
+  }
+  .agent-row {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-left: 45px;
+    padding: 5px 26px 5px 12px;
+    border-left: 1px solid var(--line);
+    font-size: 13px;
+  }
+  .agent-row small {
+    flex: none;
+    color: var(--ink);
+    font-size: 11px;
+  }
   .entry .chat {
-    height: 42px;
-    justify-content: flex-start;
-    padding: 0 12px 0 38px;
-    gap: 10px;
+    display: grid;
+    grid-template-columns: 15px minmax(0, 1fr) auto;
+    height: 36px;
+    padding: 0 26px 0 10px;
+    gap: 3px 8px;
     width: 100%;
-    font-size: 15px;
+    font-size: 14px;
+    font-weight: 500;
+    line-height: 1.4;
     background: transparent;
     color: inherit;
   }
-  .entry.active {
-    background: color-mix(in srgb, #5185ee 15%, transparent);
-    color: inherit;
-    font-weight: 560;
+  .active .chat {
+    font-weight: 600;
   }
-  .active:before {
+  .chat-title {
+    display: flex;
+    min-width: 0;
+    align-items: center;
+    gap: 6px;
+  }
+  .tracked .chat {
+    height: 52px;
+    grid-template-columns: 15px minmax(0, 1fr);
+    align-content: center;
+  }
+  .edge .close,
+  .tracked .close {
+    top: 2px;
+  }
+  .chat .signals {
+    position: relative;
+    justify-content: center;
+  }
+  .chat .sig + .sig {
+    position: absolute;
+    right: 13px;
+    background: var(--paper);
+  }
+  .details {
+    display: flex;
+    align-items: center;
+    justify-content: flex-end;
+    min-width: 0;
+    color: var(--ink);
+    font-size: 11px;
+    font-weight: 400;
+    font-variant-numeric: tabular-nums;
+  }
+  .tracked .details {
+    grid-column: 2;
+    gap: 12px;
+  }
+  .response-stat {
+    display: flex;
+    align-items: baseline;
+    gap: 4px;
+    min-width: 0;
+  }
+  .response-stat .cut:first-child {
+    flex-shrink: 0;
+  }
+  .response-stat .cut:empty {
+    display: none;
+  }
+  .response-stat .cut {
+    text-align: right;
+  }
+  .chat-slot:not(.tracked) .response-stat {
+    display: none;
+  }
+  .details .tokens {
+    margin: 0;
+    text-align: right;
+  }
+  .chat [data-tone="working"] { color: var(--blue); }
+  .chat [data-tone="done"] { color: light-dark(#078063, #66d6b5); }
+  .chat [data-tone="warn"] { color: light-dark(#a35900, #ffbe68); }
+  .chat [data-tone="critical"] { color: var(--orca-destructive, #df4848); }
+  @media (max-width: 345px) {
+    .chat-slot { margin-left: 13px; }
+    .entry .chat { padding: 0 23px 0 6px; }
+    .entry .close { width: 22px; }
+    .tracked .details { gap: 9px; }
+  }
+  .bot-label {
+    flex: none;
+    max-width: 31%;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 11px;
+    padding: 2px 5px;
+    border-radius: 5px;
+    color: var(--ink);
+    background: color-mix(in srgb, currentColor 9%, transparent);
+  }
+  .task .entry.active {
+    background: color-mix(in srgb, var(--blue) 10%, transparent);
+    color: var(--blue);
+    font-weight: 600;
+  }
+  :is(.tracked, .edge) .entry {
+    --stripe: light-dark(#44a58e, #62bfaa);
+    --wash: color-mix(in srgb, var(--stripe) 9%, var(--paper));
+    color: var(--orca-card-foreground, light-dark(#20232a, #edf3f1));
+    --ink: var(--orca-muted-foreground, light-dark(#606b72, #b3c7c2));
+    background: var(--wash);
+  }
+  :is(.tracked, .edge) .entry:hover {
+    background: color-mix(in srgb, var(--stripe) 15%, var(--paper));
+  }
+  :is(.tracked, .edge) .entry:not(.active)::before {
     content: "";
     position: absolute;
-    left: 0;
+    inset: 7px auto 7px 0;
     width: 3px;
-    height: 21px;
     border-radius: 3px;
-    background: var(--blue);
+    background: var(--stripe);
+    pointer-events: none;
   }
-  .entry:hover .chat,
-  .entry:focus-within .chat {
-    padding-right: 33px;
+  :is(.tracked, .edge) .chat-title { font-weight: 600; }
+  .tracked .chat:has(.sig + .sig) { padding-left: 25px; }
+  :is(.tracked, .edge) .chat .sig + .sig { right: 16px; background: transparent; }
+  .chat-slot:not(.tracked, .task, .selected) .entry:not(:hover) .chat-title {
+    color: var(--ink);
+    font-weight: 400;
+  }
+  :is(.chat-slot:not(.task), .edge) .entry.active {
+    background: color-mix(in srgb, var(--blue) 18%, var(--paper));
+    color: var(--orca-card-foreground, light-dark(#20232a, #edf3f1));
+  }
+  .entry.active .chat-title {
+    font-weight: 650;
+  }
+  .entry .tokens {
+    font: 11px ui-monospace, monospace;
+    opacity: 0.78;
+  }
+  .edge .entry:is(:hover, :focus-within) .chat > .arrow {
+    visibility: hidden;
+  }
+  .tokens {
+    flex: none;
+    margin-left: auto;
+    font-size: 12px;
+    font-weight: 450;
+    color: var(--ink);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+  .head .tokens {
+    margin: 0 6px 0 5px;
+    font-weight: 600;
   }
   .close {
     display: none;
     position: absolute;
-    right: 3px;
-    width: 27px;
+    right: 0;
+    width: 25px;
     height: 27px;
     color: var(--ink);
   }
@@ -222,9 +478,11 @@
     color: var(--blue);
     animation: rotate 1.15s infinite linear;
   }
-  .read {
-    color: var(--ink);
-    opacity: 0.72;
+  .monitoring {
+    color: light-dark(#087f78, #52d5c6);
+  }
+  .sig[data-state="read"] {
+    width: 15px;
   }
   .wait {
     color: #db942d;
@@ -306,6 +564,44 @@
     pointer-events: none;
     box-shadow: 0 0 0 1px var(--paper);
   }
+  #usage-tip {
+    position: fixed;
+    z-index: 40;
+    pointer-events: none;
+    width: min(288px, 100vw - 16px);
+    max-height: calc(100vh - 16px);
+    overflow: auto;
+    background: var(--orca-popover, #fff);
+    color: var(--orca-popover-foreground, #171717);
+    border: 1px solid var(--line);
+    border-radius: 10px;
+    padding: 10px 12px;
+    box-shadow: 0 4px 18px #0002;
+    font-size: 12px;
+    font-variant-numeric: tabular-nums;
+    overflow-wrap: anywhere;
+  }
+  #usage-tip > div {
+    display: flex;
+    justify-content: space-between;
+    gap: 8px;
+    font-weight: 600;
+  }
+  #usage-tip > div + div {
+    margin-top: 8px;
+    padding-top: 7px;
+    border-top: 1px solid var(--line);
+  }
+  #usage-tip > .model {
+    margin-top: 3px;
+    padding: 0 0 0 8px;
+    border: 0;
+    font-weight: 400;
+    color: var(--ink);
+  }
+  #usage-tip span:last-child {
+    flex: none;
+  }
   dialog {
     width: min(320px, 90%);
     background: var(--orca-popover, #fff);
@@ -314,13 +610,92 @@
     padding: 18px;
     border-radius: var(--orca-radius, 12px);
   }
+  .recent-button, #recent-dismiss {
+    flex: none;
+    width: 26px;
+    height: 26px;
+    color: var(--ink);
+  }
+  .recent-button {
+    position: relative;
+  }
+  .recent-count {
+    position: absolute;
+    pointer-events: none;
+    top: -8px;
+    left: 17px;
+    z-index: 1;
+    padding: 1px 5px;
+    border-radius: 10px;
+    font: 650 11px/15px var(--orca-font-sans, system-ui);
+    color: white;
+    background: #2863ce;
+    box-shadow: 0 1px 4px #12254626;
+    animation: received 800ms ease-out both;
+  }
+  @keyframes received {
+    0% { opacity: 0; transform: translateY(5px) scale(.8); }
+    18%, 68% { opacity: 1; transform: none; }
+    100% { opacity: 0; transform: translateY(-6px); }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    .recent-count { animation: none; }
+  }
+  #recent {
+    padding: 0;
+    width: min(400px, 94%);
+    max-height: 82vh;
+    box-shadow: 0 14px 48px #0002;
+  }
+  #recent[open] {
+    display: flex;
+    flex-direction: column;
+  }
+  #recent header {
+    padding: 12px 10px 10px 15px;
+    border-bottom: 1px solid var(--line);
+    gap: 8px;
+  }
+  #recent header div { min-width: 0; }
+  #recent-project, #recent-list small, #recent-list time {
+    display: block;
+    font: 12px/1.5 var(--orca-font-sans, system-ui);
+    color: var(--ink);
+  }
+  #recent-list {
+    overflow: auto;
+    overscroll-behavior: contain;
+    padding: 6px;
+  }
+  #recent-list button {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    gap: 4px 10px;
+    width: 100%;
+    padding: 10px 9px;
+    text-align: left;
+  }
+  #recent-list b {
+    grid-column: 1 / -1;
+    font-weight: 550;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  #recent-list time {
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+  #recent-list button:disabled { opacity: 0.6; cursor: progress; }
+  #recent-empty, #recent-message:not(:empty) {
+    margin: 0;
+    text-align: center;
+    color: var(--ink);
+    padding: 12px 12px 22px;
+    font-size: 13px;
+  }
   dialog::backdrop {
     background: #11182750;
-  }
-  form div {
-    display: flex;
-    justify-content: flex-end;
-    gap: 15px;
   }
   dialog strong {
     font-size: 16px;
@@ -329,25 +704,34 @@
     overflow-wrap: anywhere;
     margin: 10px 0 16px;
   }
-  #confirm button {
-    padding: 7px 12px;
+  #chat-menu {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+    padding: 4px;
+    border-radius: 9px;
+    border: 1px solid var(--line);
+    background: var(--orca-popover, #fff);
+    color: var(--orca-popover-foreground, #171717);
+    box-shadow: 0 4px 18px #0002;
   }
-  #confirm .primary {
-    min-height: 34px;
+  #chat-menu button {
+    padding: 6px 14px;
   }
   aside {
+    min-width: 0;
     padding: 9px;
     min-height: 100vh;
     border-radius: 0;
   }
-  header {
+  .rail-top {
     position: sticky;
     top: 0;
-    background: var(--orca-background, #fff);
-    padding: 8px 12px;
-    margin: -9px -9px 10px;
     z-index: 3;
-    border-bottom: 1px solid var(--line);
+    margin: -9px -9px 10px;
+    padding: 0 13px;
+    background: color-mix(in srgb, var(--rail-bg) 97%, currentColor);
+    box-shadow: 0 1px 0 var(--line);
   }
   .fail,
   #error {
@@ -363,30 +747,127 @@
   .name.current {
     color: var(--orca-foreground, #222);
   }
-  #confirm .primary {
-    background: var(--orca-primary, #242424);
-    color: var(--orca-primary-foreground, #fff);
-  }
   #tree:empty:after {
     content: "暂无项目";
     color: var(--ink);
   }
+  #overview {
+    padding: 9px 0;
+    font-variant-numeric: tabular-nums;
+  }
+  #overview-toggle {
+    color: var(--ink);
+    min-width: 18px;
+    height: 22px;
+    padding: 0 2px;
+    gap: 3px;
+  }
+  #overview-toggle:hover {
+    background: color-mix(in srgb, currentColor 9%, transparent);
+  }
+  #overview-toggle .arrow { color: inherit; }
+  .rail-top:has(#overview[hidden]) {
+    padding: 5px 13px;
+  }
+  #overview-toggle.open {
+    position: absolute;
+    top: 8px;
+    right: 7px;
+  }
+  #overview-toggle.open span { display: none; }
+  .metrics, .pair {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 4px;
+    color: var(--ink);
+    font-size: 11px;
+  }
+  .metrics div, .pair div {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .pair {
+    padding: 0 15px 8px 0;
+    margin-bottom: 8px;
+    border-bottom: 1px solid color-mix(in srgb, var(--line) 70%, transparent);
+  }
+  .pair svg { color: var(--ink); }
+  #overview b {
+    color: var(--orca-foreground, #20232a);
+    font: 600 12px ui-monospace, monospace;
+    white-space: nowrap;
+  }
+  #overview .pair b { font-size: 14px; }
+  #overview .warn { color: light-dark(#994d06, #ffbe68); }
+  #overview .critical { color: var(--orca-destructive, light-dark(#b42336, #ff9797)); }
+  @media (max-width: 345px) {
+    .rail-top { padding: 0 8px; }
+    .metrics div, .pair div { gap: 3px; }
+    #overview b { font-size: 11px; }
+    #overview .pair b { font-size: 12px; }
+  }
+  #usage-tip > .trend {
+    height: 40px;
+    gap: 5px;
+    justify-content: center;
+    align-items: end;
+    padding: 0;
+    margin: 9px 0 5px;
+    border: 0;
+  }
+  .trend i {
+    flex: 1;
+    max-width: 38px;
+    background: var(--blue);
+    border-radius: 3px 3px 1px 1px;
+    opacity: .65;
+  }
+  .trend i.slow { background: light-dark(#b36706, #ffbe68); }
+  .trend i:last-child { opacity: 1; }
 </style>
 <aside>
-  <header>项目</header>
+  <div class="rail-top">
+    <button id="overview-toggle" aria-controls="overview" aria-expanded="true" class="open">
+      <span>本机概览</span>
+      <svg class="arrow" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" /></svg>
+    </button>
+    <section id="overview" aria-label="本机概览">
+      <div class="pair">
+        <div id="today-stat">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
+          <span>今日 Token</span><b id="today">—</b>
+        </div>
+        <div><span>生成速度</span><b id="speed">—</b></div>
+      </div>
+      <div class="metrics">
+        <div><span>CPU</span><b id="cpu">—</b></div>
+        <div><span>内存</span><b id="memory">—</b></div>
+        <div><span>热状态</span><b id="heat">—</b></div>
+        <div><span>可用</span><b id="disk">—</b></div>
+      </div>
+    </section>
+  </div>
   <div id="error" role="alert"></div>
+  <div id="upper" class="edge"></div>
   <div id="tree">正在读取…</div>
+  <div id="lower" class="edge"></div>
 </aside>
-<dialog id="confirm" aria-labelledby="question" aria-describedby="target">
-  <form method="dialog">
-    <strong id="question">关闭这条对话？</strong>
-    <p id="target"></p>
-    <div>
-      <button value="cancel" autofocus>取消</button
-      ><button class="primary" value="close">确认关闭</button>
-    </div>
-  </form>
+<div id="usage-tip" role="tooltip" hidden></div>
+<dialog id="recent" aria-labelledby="recent-title" aria-describedby="recent-project">
+  <header>
+    <div><strong id="recent-title">最近关闭的对话</strong><div class="cut" id="recent-project"></div></div>
+    <button id="recent-dismiss" aria-label="关闭列表" autofocus>×</button>
+  </header>
+  <div id="recent-list"></div>
+  <p id="recent-empty">暂无最近关闭的对话</p>
+  <div id="recent-message" role="status"></div>
 </dialog>
+<div id="chat-menu" popover="manual">
+  <button data-act="close" autofocus>关闭对话</button>
+</div>
 <script>
   const $ = (s) => document.querySelector(s),
     tree = $("#tree");
@@ -394,13 +875,16 @@
     fail: "M5 5l14 14M19 5 5 19",
     idle: "M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0",
     close: "M6 6l12 12M6 18 18 6",
+    recent: "M3 11a9 9 0 1 1 2 7M3 4v7h7M12 7v5l3 2",
     grip: "M9 5h.1M15 5h.1M9 12h.1M15 12h.1M9 19h.1M15 19h.1",
     arrow: "M9 5l7 7-7 7",
+    bot: "M12 3v4M6 7h12q3 0 3 3v7q0 3-3 3H6q-3 0-3-3v-7q0-3 3-3M8 12v2m8-2v2M1 12v3m22-3v3",
     folder: "M3 6q0-2 2-2h5l3 3h6q2 0 2 2v9q0 2-2 2H5q-2 0-2-2Z",
+    turn: "M4 4v8q0 3 3 3h13m-5-5 5 5-5 5",
     branch: "M6 3v12m0 0a3 3 0 1 0 .01 0M18 9a3 3 0 1 0-.01 0M6 15q12 0 12-6",
+    monitoring: "M4 4h16q2 0 2 2v9q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM12 17v4M8 21h8",
     run: "M21 12a9 9 0 1 1-9-9",
     new: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M9 12l2 2 4-4",
-    read: "M20 6 9 17l-5-5",
     wait: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M9 9a3 3 0 1 1 4 2.8q-1 .4-1 2M12 17h.1",
   };
   const icon = (k) =>
@@ -413,21 +897,27 @@
     idle: "空闲",
     fail: "执行失败",
     run: "工作中",
+    monitoring: "AI 已完成，仍有后台任务运行",
     wait: "等待确认",
     new: "已完成 · 未读",
     read: "已完成 · 已读",
   };
+  function rowStates(t) {
+    if (t.taskParent && !["wait", "fail"].includes(t.state)) return [];
+    return t.state === "monitoring" && t.unread ? ["new", "monitoring"] : [t.state];
+  }
   function status(state) {
     const el = document.createElement("span");
     el.className = "sig";
     el.dataset.state = state;
     el.title = label[state];
     el.setAttribute("aria-label", label[state]);
-    el.innerHTML = icon(state);
+    if (state !== "read") el.innerHTML = icon(state);
     return el;
   }
 
   let projects = [],
+    bots,
     active,
     drag,
     layout = {},
@@ -462,6 +952,7 @@
   let saves = Promise.resolve();
   function save() {
     const data = { root: { order: projects.map((p) => p.key) } };
+    if (bots) data[bots.token] = { fold: bots.fold };
     for (const p of projects) {
       data[p.token] = { fold: p.fold, order: p.items.map((w) => w.key) };
       for (const w of p.items) data[w.token] = { fold: w.fold };
@@ -477,17 +968,28 @@
     eventTimer;
   let structureChanged = false;
   const recentStates = new Map();
+  const botEvents = new Map();
+  let resumeBots = true;
   function onAgentStatus(event) {
-    if (document.hidden) return;
     if (event?.paneKey) {
       const signature = JSON.stringify([
         event.state,
+        event.workingMode,
+        event.activity?.unread,
         event.mainAgent?.stateStartedAt,
         event.mainAgent?.outcome,
         event.sessionId,
       ]);
       if (recentStates.get(event.paneKey) === signature) return;
       recentStates.set(event.paneKey, signature);
+      // event.sessionId belongs to the provider. The Orca ID is in paneKey.
+      const id = /^structured-agent-session-([^:]+):/.exec(event.paneKey)?.[1];
+      if (id && event.workspaceId?.startsWith("folder:")) {
+        botEvents.set(id, {
+          id, workspace: event.workspaceId,
+          state: event.mainAgent?.outcome === "failed" ? "failed" : event.state,
+        });
+      }
     }
     scheduleRefresh();
   }
@@ -500,14 +1002,83 @@
     eventTimer = setTimeout(refresh, 120);
   }
   function flushPending() {
-    if (pending && !busy && !reading && !drag && !confirmBox.open)
-      scheduleRefresh();
+    if (pending && !busy && !reading && !drag) scheduleRefresh();
+  }
+  const closing = [];
+  async function showClosed(data) {
+    const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+    const folds = [];
+    for (const { project, rowId, session } of closing.splice(0)) {
+      const group = data.bots?.key === project.key
+        ? data.bots
+        : data.projects.find(p => p.key === project.key);
+      if (!group?.recent?.some(r => r.session === session)) continue;
+      const button = tree.querySelector(`.recent-button[data-id="${project.id}"]`);
+      if (!button) continue;
+      const badge = document.createElement("span");
+      badge.className = "recent-count";
+      badge.setAttribute("aria-hidden", "true");
+      badge.textContent = "+1";
+      button.querySelector(".recent-count")?.remove();
+      button.append(badge);
+      setTimeout(() => badge.remove(), 800);
+      button.animate(
+        [
+          {},
+          {
+            offset: 0.25,
+            color: "var(--blue)",
+            backgroundColor: "color-mix(in srgb, var(--blue) 16%, transparent)",
+            transform: reduced ? "none" : "scale(1.16)",
+          },
+          {},
+        ],
+        { duration: 650, easing: "ease-out" },
+      );
+      const row = tree.querySelector(`[data-key="${rowId}"]`);
+      if (!row || reduced) continue;
+      const height = row.offsetHeight;
+      row.style.overflow = "hidden";
+      folds.push(row.animate(
+        [{ height: height + "px", opacity: 1 }, { height: "0px", opacity: 0 }],
+        { duration: 200, easing: "ease-out", fill: "forwards" },
+      ).finished);
+    }
+    await Promise.allSettled(folds);
+  }
+  let pendingReveal, navigationVersion = 0;
+  function revealChat() {
+    if (!pendingReveal || document.hidden || busy || drag) return;
+    const { project, workspace, tab } = pendingReveal;
+    const p = project === bots?.key ? bots : projects.find((x) => x.key === project);
+    if (!p) return;
+    const w = p === bots ? null : p.items.find((x) => x.key === workspace);
+    const row = (p === bots ? p.items : w?.items)?.find(
+      (t) => t.key === tab && (p !== bots || t.workspace === workspace),
+    );
+    if (!row) return;
+    pendingReveal = undefined;
+    active = row;
+    p.fold = false;
+    if (w) w.fold = false;
+    save();
+    render();
+    const selected = tree.querySelector(".chat-slot.selected");
+    const card = selected.closest("article").getBoundingClientRect();
+    const top = $(".rail-top").getBoundingClientRect().bottom + 8;
+    const overflow = selected.getBoundingClientRect().bottom - innerHeight + 8;
+    window.scrollBy(0, Math.max(card.top - top, overflow));
+    syncEdges();
+    const rect = selected.getBoundingClientRect();
+    const above = rect.top - top - upper.offsetHeight;
+    const below = rect.bottom + lower.offsetHeight + 8 - innerHeight;
+    if (above < 0 || below > 0) window.scrollBy(0, above < 0 ? above : below);
   }
   async function refresh() {
     clearTimeout(eventTimer);
     eventTimer = undefined;
     if (document.hidden) return;
-    if (busy || reading || drag || confirmBox.open) {
+    if (busy || reading || drag) {
       pending = true;
       return;
     }
@@ -516,14 +1087,33 @@
     try {
       const structure = structureChanged;
       structureChanged = false;
-      const data = await request("snapshot", { structure });
+      const closeCount = closing.length;
+      const beforeNavigation = navigationVersion;
+      const events = [...botEvents.values()];
+      botEvents.clear();
+      const resume = resumeBots;
+      resumeBots = false;
+      const data = await request("snapshot", { structure, events, resume });
       if (document.hidden) return;
-      if (busy || drag || confirmBox.open) {
+      if (busy || drag || closing.length !== closeCount || beforeNavigation !== navigationVersion) {
         pending = true;
         return;
       }
+      showResponse(data.response);
       const version = JSON.stringify(data);
-      if (previous === version) return;
+      if (previous === version && !pendingReveal) {
+        closing.length = 0;
+        return;
+      }
+      if (closing.length) {
+        busy = true;
+        try {
+          await showClosed(data);
+        } finally {
+          busy = false;
+        }
+      }
+      if (beforeNavigation !== navigationVersion) return;
       const known = new Set(
         projects.flatMap((p) =>
           p.items.flatMap((w) => w.items.map((t) => t.key)),
@@ -531,7 +1121,11 @@
       );
       projects = data.projects;
       active = null;
+      bots = data.bots;
+      if (bots) attach([bots], "sections");
       attach(projects, "root");
+      for (const id of expanded)
+        if (!find(id)[2]?.agents?.length) expanded.delete(id);
 
       if (previous)
         for (const p of projects)
@@ -543,7 +1137,11 @@
       previous = version;
       alertUser(data.warning);
       render();
+      revealChat();
+      pendingReveal = undefined;
+      if (recentBox.open) renderRecent();
     } catch (e) {
+      showResponse(null);
       structureChanged = true;
       previous = "";
       alertUser("读取失败 " + e.message);
@@ -553,6 +1151,11 @@
     }
   }
   function find(id) {
+    if (bots) {
+      if (bots.id === id) return [bots];
+      const row = bots.items.find((t) => t.id === id);
+      if (row) return [bots, { key: row.workspace, name: row.bot }, row];
+    }
     for (const p of projects) {
       if (p.id === id) return [p];
       for (const w of p.items) {
@@ -587,7 +1190,7 @@
   function reconcile(parent, items, keyOf, create, update, header = null) {
     const old = new Map();
     for (const el of parent.children)
-      if (el !== header) old.set(el.dataset.key, el);
+      if (el !== header && el !== parent.moreButton) old.set(el.dataset.key, el);
     const keys = new Set(items.map(keyOf));
     for (const [key, el] of old) if (!keys.has(key)) el.remove();
     let next = header ? header.nextElementSibling : parent.firstElementChild;
@@ -605,21 +1208,245 @@
     }
   }
 
-  const keyOf = (item) => String(item.id);
+  const keyOf = (item) => item.taskParent ? "task-" + item.id : String(item.id);
   const caption = '<span class="cut"></span>';
+  const compact = new Intl.NumberFormat("en-US", {
+    notation: "compact",
+    maximumSignificantDigits: 3,
+  });
+  const usageTip = $("#usage-tip");
+  const hints = new WeakMap();
+  let anchor;
+  function hideUsage() {
+    anchor?.removeAttribute("aria-describedby");
+    anchor = null;
+    usageTip.hidden = true;
+  }
+  function bindUsage(el, data) {
+    hints.set(el, data);
+    // Suppress the enclosing chat button's native title over the number.
+    attribute(el, "title", "");
+    if (el === anchor) showUsage(el);
+  }
+  function formatShare(tokens, total) {
+    const percent = (tokens / total) * 100;
+    if (percent > 0 && percent < 0.01) return "<0.01%";
+    return percent.toLocaleString("en-US", {
+      maximumFractionDigits: percent < 1 ? 2 : 1,
+    }) + "%";
+  }
+  const seconds = (ms) => ms == null ? "—" : (ms / 1000).toFixed(2) + "s";
+  function responseDetails(r, line) {
+    if (!r || r.hint) {
+      usageTip.textContent = r?.hint ?? "AI 响应记录暂不可用";
+      return;
+    }
+    line("Codex · 主线程", r.status);
+    if (r.speed) line("近 30 秒输出", r.speed + " tok/s");
+    if (r.waiting) line("最近进展", new Date(r.waiting).toLocaleTimeString(), true);
+    if (r.probeSince && !overview.hidden) {
+      line("chatgpt.com · TLS", networkText(networkSample));
+      if (networkSample?.checked)
+        line("探测时间", new Date(networkSample.checked).toLocaleTimeString(), true);
+      line("仅反映新连接可达性", "含解析和握手", true);
+    }
+    line("近 30 分钟重试", r.retries == null ? "不可用" : r.retries + " 次", true);
+    const trend = r.trend ?? [];
+    line("首 Token · 最近 " + trend.length + " 轮", trend.length ? seconds(r.ms) : "暂无记录");
+    if (trend.length) {
+      const bars = document.createElement("div");
+      bars.className = "trend";
+      const max = Math.max(...trend);
+      for (const ms of trend) {
+        const bar = document.createElement("i");
+        if (ms >= 5000) bar.className = "slow";
+        bar.style.height = Math.max(5, 100 * ms / (max || 1)) + "%";
+        bars.append(bar);
+      }
+      usageTip.append(bars);
+      line("左旧右新 · 橙色 ≥ 5s", "峰值 " + seconds(max), true);
+      line("中位数 / P90", seconds(r.median) + " / " + seconds(r.p90), true);
+      line("上轮完成", new Date(r.time).toLocaleString(), true);
+    }
+    if (r.waiting) usageTip.append("长时间思考或生成时，日志也可能暂时没有新进展。");
+  }
+  function showUsage(el) {
+    const { tokens, parts = [], today, warning } = hints.get(el);
+    usageTip.replaceChildren();
+    function line(label, value, model = false) {
+      const row = document.createElement("div");
+      if (model) row.className = "model";
+      for (const text of [label, value]) {
+        const span = document.createElement("span");
+        span.textContent = text;
+        row.append(span);
+      }
+      usageTip.append(row);
+    }
+    if (hints.get(el).response) {
+      responseDetails(hints.get(el).response, line);
+    } else if (tokens == null) {
+      usageTip.textContent = today ? "今日用量暂不可用" : "暂无用量记录";
+    } else {
+      line(today ? "今日 Token" : "合计 Token", compact.format(tokens));
+      const groups = new Map();
+      for (const part of parts) {
+        if (!groups.has(part.provider))
+          groups.set(part.provider, { tokens: 0, models: [] });
+        const group = groups.get(part.provider);
+        group.tokens += part.tokens;
+        group.models.push(part);
+      }
+      for (const [provider, group] of [...groups].sort(
+        (a, b) => b[1].tokens - a[1].tokens,
+      )) {
+        const share = tokens
+          ? " · " + formatShare(group.tokens, tokens)
+          : "";
+        line(provider + share, compact.format(group.tokens));
+        for (const part of group.models.sort((a, b) => b.tokens - a.tokens))
+          line(part.model, compact.format(part.tokens), true);
+      }
+      if (warning) usageTip.append(warning);
+    }
+    anchor = el;
+    attribute(el, "aria-describedby", usageTip.id);
+    usageTip.hidden = false;
+    const rect = el.getBoundingClientRect();
+    const left = Math.min(rect.right, innerWidth - 8) - usageTip.offsetWidth;
+    const height = usageTip.offsetHeight;
+    const top = rect.bottom + 6 + height <= innerHeight - 8
+      ? rect.bottom + 6 : rect.top - height - 6;
+    usageTip.style.left = Math.max(8, left) + "px";
+    usageTip.style.top = Math.max(8, top) + "px";
+  }
+  document.addEventListener("pointerover", (e) => {
+    const el = e.target.closest(".tokens, #today-stat, .response-stat, .chat .signals, .entry.active .chat-title");
+    if (el && el !== anchor && hints.has(el) && !drag) showUsage(el);
+  });
+  document.addEventListener("pointerout", (e) => {
+    if (anchor && !anchor.contains(e.relatedTarget)) hideUsage();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") hideUsage();
+  });
+  window.addEventListener("scroll", hideUsage, true);
+  window.addEventListener("resize", hideUsage);
+  document.addEventListener("pointerdown", hideUsage);
+  function updateTokens(parent, { tokens, parts, model }) {
+    const el = parent.querySelector(".tokens");
+    const text = tokens == null ? "—" : compact.format(tokens);
+    if (el.textContent !== text) el.textContent = text;
+    bindUsage(el, {
+      tokens,
+      parts: parts ?? [{ provider: "Codex", model: model || "未知模型", tokens }],
+    });
+  }
+  const expanded = new Set();
   function createRow(t) {
+    const wrapper = document.createElement("div");
     const el = document.createElement("div");
     el.className = "entry";
-    const chat = button("select", t.id, "chat", caption);
-    chat.prepend(status(t.state));
+    if (t.taskParent) {
+      const slot = document.createElement("div");
+      slot.className = "chat-slot task";
+      slot.entry = el;
+      el.classList.add("task");
+      el.append(button("select", t.id, "chat", icon("turn") + '<span class="dot"></span>' + caption + icon("arrow")),
+        button("close", t.id, "close", icon("close"), "关闭对话"));
+      slot.append(el);
+      return slot;
+    }
+    const chat = button(
+      "select",
+      t.id,
+      "chat",
+      '<span class="chat-title">' + (t.bot ? '<span class="bot-label"></span>' : '') +
+        caption + '</span><span class="details"><span class="cut origin"></span>' +
+        '<span class="response-stat">' +
+        '<span class="cut"></span><span class="cut"></span></span>' +
+        '<span class="tokens"></span></span>' + icon("arrow"),
+    );
+    const signals = document.createElement("span");
+    signals.className = "signals";
+    chat.prepend(signals);
     el.append(chat, button("close", t.id, "close", icon("close"), "关闭对话"));
-    return el;
+    el.append(button("agents", t.id, "agents-toggle", icon("arrow")));
+    const slot = document.createElement("div");
+    slot.className = "chat-slot";
+    slot.entry = el;
+    slot.append(el);
+    wrapper.append(slot, document.createElement("div"));
+    return wrapper;
   }
-  function updateRow(el, t) {
+  function updateRow(wrapper, t, project, workspace) {
+    if (t.taskParent) {
+      wrapper.classList.toggle("selected", active === t);
+      const entry = wrapper.entry;
+      const chat = entry.firstElementChild;
+      const state = t.state === "read" ? "已结束" : label[t.state];
+      const tokens = t.tokens == null ? "暂无用量记录" : compact.format(t.tokens) + " Token";
+      const description = [t.name, state, tokens, "主对话 · " + t.taskParent].join(" · ");
+      const cut = chat.querySelector(".cut");
+      if (cut.textContent !== t.name) cut.textContent = t.name;
+      attribute(chat, "data-state", t.state);
+      attribute(chat, "title", description);
+      attribute(chat, "aria-label", description);
+      attribute(chat, "aria-pressed", active === t);
+      entry.classList.toggle("active", active === t);
+      return;
+    }
+    const slot = wrapper.firstElementChild;
+    const el = slot.entry;
+    slot.classList.toggle("tracked", t.state !== "read");
+    slot.classList.toggle("selected", active === t);
+    const toggle = el.querySelector(".agents-toggle");
+    const count = t.agents?.length ?? 0;
+    const open = count > 0 && expanded.has(t.id);
+    toggle.hidden = !count;
+    toggle.classList.toggle("open", open);
+    attribute(toggle, "aria-expanded", open);
+    title(toggle, (open ? "收起" : "展开") + count + " 个子智能体");
+    const list = wrapper.lastElementChild;
+    reconcile(
+      list,
+      open ? Array.from(t.agents.keys()) : [],
+      (i) => "agent-" + i,
+      () => {
+        const row = document.createElement("div");
+        row.className = "agent-row";
+        row.innerHTML = caption + '<small></small><span class="tokens"></span>';
+        return row;
+      },
+      (row, i) => {
+        const a = t.agents[i];
+        title(row, a.name);
+        row.querySelector("small").textContent =
+          a.state === "closed"
+            ? "已关闭"
+            : a.state === "open"
+              ? "未关闭"
+              : "未知";
+        updateTokens(row, a);
+      },
+    );
     const chat = el.firstElementChild;
-    const sig = chat.firstElementChild;
-    if (sig.dataset.state !== t.state) sig.replaceWith(status(t.state));
-    title(chat, t.name);
+    reconcile(chat.firstElementChild, rowStates(t), (s) => s, status);
+    const chatTitle = chat.querySelector(".cut");
+    if (chatTitle.textContent !== t.name) chatTitle.textContent = t.name;
+    if (t.bot) {
+      const label = chat.querySelector(".bot-label");
+      if (label.textContent !== t.bot) label.textContent = t.bot;
+    }
+    const origin = chat.querySelector(".origin");
+    const source = t.bot || project.name;
+    if (origin.textContent !== source) origin.textContent = source;
+    const location = project.name + " / " + (t.bot || workspace.name);
+    const description = [t.name, ...rowStates(t).map(s => label[s]), location].join(" · ");
+    attribute(chat, "title", description);
+    attribute(chat, "aria-label", description);
+    bindResponse(chat, t);
+    updateTokens(chat, t);
     attribute(chat, "aria-pressed", active === t);
     el.classList.toggle("active", active === t);
   }
@@ -634,30 +1461,58 @@
         "fold",
         n.id,
         "toggle",
-        icon("arrow") + (workspace ? "" : icon("folder") + caption),
+        icon("arrow") +
+          (workspace ? "" : icon(n === bots ? "bot" : "folder") + caption),
       ),
     );
     if (workspace)
       head.append(button("workspace", n.id, "name", icon("branch") + caption));
+    if (!workspace) {
+      const recent = button("recent", n.id, "recent-button", icon("recent"), "最近关闭的对话");
+      recent.setAttribute("aria-haspopup", "dialog");
+      head.append(recent);
+    }
     const signals = document.createElement("div");
     signals.className = "signals";
     head.append(
       signals,
-      button(
-        "grip",
-        n.id,
-        "grip",
-        icon("grip"),
-        "按住拖动排序，或使用上下方向键",
-      ),
+      Object.assign(document.createElement("span"), { className: "tokens" }),
     );
+    if (n !== bots)
+      head.append(
+        button(
+          "grip",
+          n.id,
+          "grip",
+          icon("grip"),
+          "按住拖动排序，或使用上下方向键",
+        ),
+      );
     el.append(head);
     return el;
   }
 
-  function updateGroup(el, n) {
+  const showAll = new Set();
+  const visibleLimit = 3;
+  function compactItems(items) {
+    if (items.length <= visibleLimit) return items;
+    const keep = new Set(items.filter((item) =>
+      (item.items && item.active) || (item.items || [item]).some((t) =>
+        t === active || t.unread || ["run", "wait", "fail", "new", "monitoring"].includes(t.state),
+      ),
+    ));
+    for (const item of items) {
+      if (keep.size >= visibleLimit) break;
+      keep.add(item);
+    }
+    return items.filter((item) => keep.has(item));
+  }
+
+  function updateGroup(el, n, project = n) {
     const workspace = el.classList.contains("workspace");
+    const flat = workspace || n === bots;
     const head = el.firstElementChild;
+    updateTokens(head, n);
     const toggle = head.firstElementChild;
     const action = (n.fold ? "展开" : "收起") + n.name;
     attribute(toggle, "title", action);
@@ -674,34 +1529,145 @@
     }
     let states = [];
     if (n.fold) {
-      const rows = workspace ? n.items : n.items.flatMap((w) => w.items);
-      states = ["wait", "fail", "run", "new"].filter((s) =>
-        rows.some((t) => t.state === s),
+      const rows = flat ? n.items : n.items.flatMap((w) => w.items);
+      const visible = new Set(rows.flatMap(rowStates));
+      states = ["wait", "fail", "run", "new", "monitoring"].filter((s) =>
+        visible.has(s),
       );
     }
     reconcile(head.querySelector(".signals"), states, (s) => s, status);
+    const compact = n.fold || n === bots ? n.items : compactItems(n.items);
+    const hidden = n.items.length - compact.length;
+    const open = showAll.has(n.id);
+    if (hidden) {
+      const more = el.moreButton ??= button("more", n.id, "more", "");
+      const unit = workspace ? "对话" : "工作区";
+      const text = open ? "⌃ 收起更多" + unit : "⌄ 展开其余 " + hidden + " 个" + unit;
+      if (more.textContent !== text) more.textContent = text;
+      attribute(more, "aria-expanded", open);
+      if (!more.parentNode) el.append(more);
+    } else {
+      el.moreButton?.remove();
+    }
     reconcile(
       el,
-      n.fold ? [] : n.items,
+      n.fold ? [] : open ? n.items : compact,
       keyOf,
-      workspace ? createRow : (w) => createGroup(w, true),
-      workspace ? updateRow : updateGroup,
+      flat ? createRow : (w) => createGroup(w, true),
+      flat
+        ? (row, t) => updateRow(row, t, project, n)
+        : (group, w) => updateGroup(group, w, project),
       head,
     );
   }
 
-  function render() {
-    if (tree.firstChild?.nodeType === Node.TEXT_NODE) tree.firstChild.remove();
-    reconcile(tree, projects, keyOf, (p) => createGroup(p, false), updateGroup);
+  const upper = $("#upper"), lower = $("#lower"), railTop = $(".rail-top");
+  let tracked = [];
+  function placeEntry(parent, entry, next = null) {
+    if (parent.moveBefore) parent.moveBefore(entry, next);
+    else parent.insertBefore(entry, next);
   }
-  const confirmBox = $("#confirm");
-  confirmBox.querySelector("form").onsubmit = (e) => {
-    e.preventDefault();
-    confirmBox.close(e.submitter?.value === "close" ? "close" : "cancel");
+
+  const edgeHeight = 52;
+  for (const edge of [upper, lower]) edge.style.setProperty("--edge-height", edgeHeight + "px");
+
+  function edgeRanges(rows, top, bottom) {
+    const limit = Math.max(0, Math.floor((bottom - top) / 3));
+    const cap = limit < edgeHeight ? limit :
+      Math.min(3, Math.floor(limit / edgeHeight)) * edgeHeight;
+    let first = 0, last = rows.length;
+    if (cap) {
+      while (first < last && rows[first].top < top + Math.min(first * edgeHeight, cap))
+        first++;
+      while (last > first && rows[last - 1].bottom >
+        bottom - Math.min((rows.length - last) * edgeHeight, cap))
+        last--;
+    }
+    return { first, last, cap };
+  }
+
+  // Measure the original slots, even when their buttons are in an edge stack.
+  function syncEdges() {
+    const top = railTop.getBoundingClientRect().bottom;
+    const rows = tracked.map(slot => slot.getBoundingClientRect());
+    const { first, last, cap } = edgeRanges(rows, top, drag?.copy ? top : innerHeight);
+    upper.style.top = top + "px";
+    upper.style.maxHeight = lower.style.maxHeight = cap + "px";
+    tracked.forEach((slot, i) => {
+      const parent = i < first ? upper : i >= last ? lower : slot;
+      const index = i < first ? i : i >= last ? i - last : 0;
+      const next = parent.children[index] ?? null;
+      if (next !== slot.entry) placeEntry(parent, slot.entry, next);
+    });
+  }
+  window.addEventListener("scroll", syncEdges, { passive: true });
+  window.addEventListener("resize", syncEdges);
+  const edgeObserver = new ResizeObserver(syncEdges);
+  edgeObserver.observe(railTop);
+  edgeObserver.observe(tree);
+
+  function render() {
+    liveStats.clear();
+    if (tree.firstChild?.nodeType === Node.TEXT_NODE) tree.firstChild.remove();
+    const sections = bots?.items.length || bots?.recent?.length
+      ? [bots, ...projects]
+      : projects;
+    reconcile(tree, sections, keyOf, (p) => createGroup(p, false), updateGroup);
+    // Selection also pins compact rows without changing their in-list height.
+    const candidates = tree.querySelectorAll(".chat-slot.tracked, .chat-slot.selected");
+    const next = new Set(candidates);
+    for (const slot of tracked) {
+      if (!slot.isConnected) slot.entry.remove();
+      else if (!next.has(slot) && slot.entry.parentNode !== slot)
+        placeEntry(slot, slot.entry);
+    }
+    tracked = Array.from(candidates);
+    syncClock();
+    syncEdges();
+  }
+  const recentBox = $("#recent"), recentList = $("#recent-list");
+  function renderRecent() {
+    const key = recentBox.dataset.project;
+    const p = key === bots?.key ? bots : projects.find(x => x.key === key);
+    if (!p) return recentBox.close();
+    $("#recent-project").textContent = p.name;
+    const rows = p.recent ?? [];
+    $("#recent-empty").hidden = rows.length > 0;
+    reconcile(recentList, rows, r => r.session, () => {
+      const item = document.createElement("button");
+      item.innerHTML = '<b></b><small class="cut"></small><time></time>';
+      return item;
+    }, (item, r) => {
+      const workspace = p === bots
+        ? { key: r.workspace, name: r.bot }
+        : p.items.find(w => w.key === r.workspace);
+      item.querySelector("b").textContent = r.name;
+      item.querySelector("small").textContent = workspace.name;
+      item.title = "点击恢复对话";
+      const date = new Date(r.closedAt), time = item.querySelector("time");
+      time.dateTime = date.toISOString();
+      time.title = date.toLocaleString("zh-CN");
+      const today = date.toDateString() === new Date().toDateString();
+      time.textContent = (today ? "" : (date.getMonth()+1) + "/" + date.getDate() + " ") +
+        date.toLocaleTimeString("zh-CN", {hour:"2-digit", minute:"2-digit",hour12:false});
+      item.onclick = () => action("restore", p, workspace, r);
+    });
+  }
+  $("#recent-dismiss").onclick = () => recentBox.close();
+  recentBox.onclick = e => {
+    if (e.target !== recentBox) return;
+    const rect = recentBox.getBoundingClientRect();
+    if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom)
+      recentBox.close();
   };
   async function action(op, p, w, t) {
     if (busy) return;
     busy = true;
+    const restoring = op === "restore";
+    if (restoring) {
+      $("#recent-message").textContent = "正在恢复对话…";
+      for (const item of recentList.children) item.disabled = true;
+    }
     alertUser("");
     try {
       const r = await request("action", {
@@ -709,36 +1675,43 @@
         project: p?.key ?? null,
         workspace: w?.key ?? null,
         tab: t?.key ?? null,
-        confirmed: op === "close",
+        ...(restoring ? { session: t.session } : {}),
       });
       if (!r.ok) throw Error(r.error);
+      if (op === "close" && r.closedSession)
+        closing.push({ project: p, rowId: keyOf(t), session: r.closedSession });
+      if (restoring) {
+        if (p === bots && p.fold) {
+          p.fold = false;
+          save();
+        }
+        recentBox.close();
+      }
     } catch (e) {
-      alertUser(e.message);
+      if (restoring && recentBox.open) $("#recent-message").textContent = e.message;
+      else alertUser(e.message);
     } finally {
+      if (restoring) for (const item of recentList.children) item.disabled = false;
       busy = false;
       void refresh();
     }
   }
-  function confirmClose(p, w, t) {
-    $("#target").textContent =
-      "确认关闭「" +
-      w.name +
-      "」中的「" +
-      t.name +
-      "」？这会关闭原生标签页，不会删除历史记录。";
-    confirmBox.returnValue = "cancel";
-    confirmBox.onclose = () => {
-      if (confirmBox.returnValue === "close") void action("close", p, w, t);
-      else flushPending();
-    };
-    confirmBox.showModal();
-  }
-  tree.oncontextmenu = (e) => {
+  const chatMenu = $("#chat-menu");
+  document.addEventListener("pointerdown", (e) => {
+    if (!chatMenu.contains(e.target)) chatMenu.hidePopover();
+  });
+  chatMenu.onfocusout = () => chatMenu.hidePopover();
+  chatMenu.onkeydown = (e) => {
+    if (e.key === "Escape") chatMenu.hidePopover();
+  };
+  upper.oncontextmenu = lower.oncontextmenu = tree.oncontextmenu = (e) => {
     const row = e.target.closest(".entry");
-    if (row) {
-      e.preventDefault();
-      confirmClose(...find(+row.dataset.key));
-    }
+    if (!row || busy) return;
+    e.preventDefault();
+    chatMenu.querySelector("button").dataset.id = row.querySelector(".chat").dataset.id;
+    chatMenu.showPopover();
+    chatMenu.style.left = Math.max(0, Math.min(e.clientX, innerWidth - chatMenu.offsetWidth)) + "px";
+    chatMenu.style.top = Math.max(0, Math.min(e.clientY, innerHeight - chatMenu.offsetHeight)) + "px";
   };
   document.addEventListener("click", (e) => {
     const b = e.target.closest("[data-act]");
@@ -746,6 +1719,23 @@
     const id = +b.dataset.id,
       [p, w, t] = find(id);
     switch (b.dataset.act) {
+      case "recent":
+        recentBox.dataset.project = p.key;
+        $("#recent-message").textContent = "";
+        renderRecent();
+        recentList.scrollTop = 0;
+        recentBox.showModal();
+        break;
+      case "more":
+        if (showAll.has(id)) showAll.delete(id);
+        else showAll.add(id);
+        render();
+        break;
+      case "agents":
+        if (expanded.has(id)) expanded.delete(id);
+        else expanded.add(id);
+        render();
+        break;
       case "fold": {
         const x = w || p;
         x.fold = !x.fold;
@@ -758,16 +1748,19 @@
       case "select":
         return action("select", p, w, t);
       case "close":
-        return confirmClose(p, w, t);
+        chatMenu.hidePopover();
+        if (t) return action("close", p, w, t);
+        break;
     }
   });
   function listFor(id) {
     let [p, w] = find(id);
-    return w ? p.items : projects;
+    if (!w) return projects;
+    return showAll.has(p.id) ? p.items : compactItems(p.items);
   }
   tree.onpointerdown = (e) => {
     const h = e.target.closest("button.grip");
-    if (!h || e.button !== 0 || !e.isPrimary || drag) return;
+    if (!h || e.button !== 0 || !e.isPrimary || drag || busy) return;
     e.preventDefault();
     const id = +h.dataset.id,
       el = h.closest("[data-key]"),
@@ -780,8 +1773,8 @@
   tree.onpointermove = (e) => {
     if (!drag || drag.pointer !== e.pointerId) return;
     if (drag.copy) {
-      const amount =
-        e.clientY < 45 ? -16 : e.clientY > innerHeight - 30 ? 16 : 0;
+      const top = $(".rail-top").getBoundingClientRect().bottom;
+      const amount = e.clientY < top ? -16 : e.clientY > innerHeight - 30 ? 16 : 0;
       if (amount) window.scrollBy(0, amount);
     }
     const dx = e.clientX - drag.x,
@@ -801,6 +1794,7 @@
       });
       document.body.append(copy);
       drag.copy = copy;
+      syncEdges();
       drag.el.classList.add("dragging");
       document.body.classList.add("sorting");
       drag.rest = drag.list
@@ -822,7 +1816,16 @@
   };
   function move(list, id, to) {
     let i = list.findIndex((x) => x.id === id);
-    if (to >= 0 && to < list.length) list.splice(to, 0, list.splice(i, 1)[0]);
+    if (to >= 0 && to < list.length) {
+      const [project, workspace] = find(id);
+      const full = workspace ? project.items : projects;
+      const visible = new Set(list);
+      list.splice(to, 0, list.splice(i, 1)[0]);
+      if (full !== list) {
+        let next = 0;
+        project.items = full.map((item) => visible.has(item) ? list[next++] : item);
+      }
+    }
     save();
     render();
   }
@@ -862,6 +1865,229 @@
     }
   };
 
+  const overview = $("#overview"),
+    overviewToggle = $("#overview-toggle");
+  function metric(id, value, hint, level = "") {
+    const el = $("#" + id);
+    el.textContent = value ?? "—";
+    el.className = level;
+    if (id === "today") bindUsage(el.parentElement, hint);
+    else el.parentElement.title = hint;
+  }
+  const liveStats = new Map();
+  let progressTimer, currentResponse, networkSample;
+  function networkText(sample) {
+    return sample?.error ?? (sample?.ms == null ? "探测中" : sample.ms + " ms");
+  }
+
+  function rowSummary(t, now, sample, probeEnabled = true) {
+    const r = t.response;
+    const fallback = {
+      read: "已读", new: "完成未读", wait: "待确认", fail: "未完成",
+      monitoring: "后台运行", run: "工作中", idle: "空闲",
+    };
+    let state = fallback[t.state];
+    let tone = { new: "done", wait: "warn", fail: "critical",
+      monitoring: "done", run: "working" }[t.state] || "";
+    let detail = "", level = "";
+    if (t.activeTasks) {
+      state = "子任务运行中（" + t.activeTasks + "）";
+      if (t.unread) detail = "未读";
+    } else if (t.state === "wait" && t.stateStartedAt > 0 && t.stateStartedAt <= now) {
+      const elapsed = Math.floor((now - t.stateStartedAt) / 1000);
+      detail = elapsed < 60 ? elapsed + "s" : Math.floor(elapsed / 60) + " 分钟";
+    } else if (t.state === "run" && r && !r.hint) {
+      state = r.status;
+      if (r.status === "刚重试") {
+        tone = "critical";
+        if (r.attempt) state = "重试 " + r.attempt;
+      } else if (r.waiting) {
+        const elapsed = Math.max(0, Math.floor((now - r.waiting) / 1000));
+        if (elapsed >= 10) tone = "warn";
+        if (elapsed >= 30) state = "疑似卡住";
+        else if (elapsed >= 10) state = "响应较慢";
+        else if (elapsed >= 5) state = "等待中";
+        if (probeEnabled && r.probeSince) state += " " + elapsed + "s";
+        else if (state === "等待中" || tone === "warn") detail = elapsed + "s";
+      }
+      if (probeEnabled && r.probeSince) {
+        detail = sample?.ms != null ? "网络 " + sample.ms + "ms" : networkText(sample);
+        level = sample?.error ? "critical" : sample?.ms >= 1500 ? "warn" : "";
+      } else if (state === "已输出" && r.speed) {
+        detail = r.speed + " tok/s";
+      }
+    } else if (["new", "monitoring"].includes(t.state) && r?.ms != null) {
+      detail = "首响应 " + seconds(r.ms);
+      if (r.ms >= 5000) level = "warn";
+    } else if (t.state === "fail" && r?.retries) {
+      detail = "30分重试 " + r.retries;
+    }
+    return { state, tone, detail, level };
+  }
+
+  function paintResponse(chat, t) {
+    const { state, tone, detail, level } = rowSummary(t, Date.now(), networkSample, !overview.hidden);
+    const stats = chat.querySelector(".response-stat");
+    function paint(el, text, color) {
+      if (el.textContent !== text) el.textContent = text;
+      if (el.dataset.tone !== color) el.dataset.tone = color;
+    }
+    paint(stats.firstElementChild, state, tone);
+    paint(stats.lastElementChild, detail, level);
+  }
+  function bindResponse(chat, t) {
+    const data = { response: t.response ?? { hint: label[t.state] } };
+    for (const el of chat.querySelectorAll(".response-stat, .signals"))
+      bindUsage(el, data);
+    const name = chat.querySelector(".chat-title");
+    if (name) {
+      if (t.state === "read" && t.response) bindUsage(name, data);
+      else {
+        hints.delete(name);
+        name.removeAttribute("title");
+        if (anchor === name) hideUsage();
+      }
+    }
+    paintResponse(chat, t);
+    if (t.response?.waiting || t.response?.probeSince || (t.state === "wait" && t.stateStartedAt))
+      liveStats.set(chat, t);
+  }
+  function tick() {
+    for (const [chat, t] of liveStats) paintResponse(chat, t);
+  }
+  function syncClock() {
+    if (document.hidden || !liveStats.size) {
+      if (progressTimer != null) clearInterval(progressTimer);
+      progressTimer = null;
+    } else if (progressTimer == null) {
+      tick();
+      progressTimer = setInterval(tick, 1000);
+    }
+  }
+  async function refreshNetwork(r) {
+    let sample;
+    try {
+      sample = await request("network");
+    } catch {
+      sample = { error: "探测不可用" };
+    }
+    if (currentResponse !== r || overview.hidden || document.hidden) return;
+    networkSample = sample ?? { error: "探测不可用" };
+    tick();
+    if (anchor && hints.get(anchor)?.response?.probeSince) showUsage(anchor);
+  }
+  function showResponse(r) {
+    if (overview.hidden || !r?.probeSince || r.probeSince !== currentResponse?.probeSince)
+      networkSample = null;
+    currentResponse = r;
+    if (r?.probeSince && !document.hidden && !overview.hidden)
+      void refreshNetwork(r);
+  }
+  function showOverview(d) {
+    metric(
+      "cpu",
+      d.cpu == null ? null : d.cpu + "%",
+      d.model ? d.model + " · " + d.cores + " 核" : "CPU 暂不可用",
+      d.cpu >= 95 ? "critical" : d.cpu >= 80 ? "warn" : "",
+    );
+    const mem = d.mem,
+      disk = d.disk;
+    const gb = (n) => (n / 1e9).toFixed(1) + " GB";
+    const gib = (n) => (n / 2 ** 30).toFixed(1) + " GiB";
+    const pressure = { 1: "正常", 2: "偏高", 4: "严重" }[d.pressure] ?? "未知";
+    metric(
+      "memory",
+      mem ? Math.round((100 * mem.used) / mem.total) + "%" : null,
+      mem
+        ? "已用约 " +
+            gib(mem.used) +
+            " / " +
+            gib(mem.total) +
+            " · 压力" +
+            pressure +
+            " · Swap " +
+            (d.swap ?? "未知")
+        : "内存暂不可用",
+      { 2: "warn", 4: "critical" }[d.pressure],
+    );
+    metric(
+      "heat",
+      ["正常", "偏热", "高温", "过热"][d.heat],
+      "macOS 系统热状态",
+      ["", "warn", "warn", "critical"][d.heat],
+    );
+    const free = disk ? disk.free / disk.total : 1;
+    metric(
+      "disk",
+      disk
+        ? disk.free < 1e10
+          ? gb(disk.free)
+          : Math.floor(disk.free / 1e9) + " GB"
+        : null,
+      disk
+        ? "启动盘可用 " +
+            gb(disk.free) +
+            " · 已用 " +
+            gb(disk.total - disk.free) +
+            " / " +
+            gb(disk.total) +
+            "（" +
+            Math.round(100 * (1 - free)) +
+            "%）"
+        : "磁盘暂不可用",
+      free < 0.05 ? "critical" : free < 0.1 ? "warn" : "",
+    );
+    const u = d.usage;
+    const partial = u?.missing
+      ? " · " + u.missing + " 处用量读取失败，数据可能不完整"
+      : "";
+    metric(
+      "today",
+      u?.today != null ? compact.format(u.today) : null,
+      { today: true, tokens: u?.today, parts: u?.parts, warning: partial.slice(3) },
+      partial ? "warn" : "",
+    );
+    metric(
+      "speed",
+      u?.speed != null ? u.speed + " tok/s" : null,
+      "最近 30 秒 Codex 关联线程的平均输出速度" + partial,
+      partial ? "warn" : "",
+    );
+  }
+  let sampling = false;
+  async function refreshOverview() {
+    if (document.hidden || overview.hidden || sampling) return;
+    sampling = true;
+    try {
+      showOverview(await request("overview"));
+      overview.removeAttribute("title");
+    } catch (e) {
+      showOverview({});
+      overview.title = "概览读取失败：" + e.message;
+    } finally {
+      sampling = false;
+    }
+  }
+  function setOverview(hidden) {
+    overview.hidden = hidden;
+    showResponse(currentResponse);
+    tick();
+    overviewToggle.classList.toggle("open", !hidden);
+    attribute(overviewToggle, "aria-expanded", !hidden);
+    title(overviewToggle, hidden ? "展开本机概览" : "收起本机概览");
+  }
+  overviewToggle.onclick = async () => {
+    setOverview(!overview.hidden);
+    refreshOverview();
+    try {
+      await orca.host.call("storage.set", {
+        key: "overviewHidden",
+        value: overview.hidden,
+      });
+    } catch (e) {
+      alertUser("概览偏好保存失败 " + e.message);
+    }
+  };
   async function init() {
     try {
       layout =
@@ -870,15 +2096,37 @@
       alertUser("布局读取失败 " + e.message);
       return;
     }
+    try {
+      setOverview(
+        (await orca.host.call("storage.get", { key: "overviewHidden" }))
+          .value === true,
+      );
+    } catch (e) {
+      setOverview(false);
+      alertUser("概览偏好读取失败 " + e.message);
+    }
+    orca.plugin.on("revealChat", (target) => {
+      navigationVersion++;
+      pendingReveal = target;
+      previous = "";
+      revealChat();
+      void refresh();
+    });
     orca.on("agent.status.changed", onAgentStatus);
     orca.on("workspace.changed", scheduleRefresh);
     orca.on("workspace.created", onStructureChange);
     orca.on("workspace.removed", onStructureChange);
-    function sync() {
+    async function sync() {
+      if (document.hidden) showResponse(null);
+      syncClock();
       recentStates.clear();
-      return refresh();
+      await refresh();
+      await refreshOverview();
     }
-    document.addEventListener("visibilitychange", sync);
+    document.addEventListener("visibilitychange", () => {
+      resumeBots = true;
+      return sync();
+    });
     await sync();
     setInterval(sync, 5000);
   }

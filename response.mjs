@@ -1,0 +1,281 @@
+import { open } from "node:fs/promises";
+import { homedir } from "node:os";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { sql } from "./usage.mjs";
+
+const root = homedir() + "/.codex";
+const windowBytes = 2 * 1024 * 1024;
+
+function consume(state, line) {
+  if (!line.includes('"event_msg"') && !line.includes('"response_item"'))
+    return;
+  const { timestamp, type, payload: p } = JSON.parse(line);
+  const time = Date.parse(timestamp);
+  if (!Number.isFinite(time) || !p) return;
+  if (type === "event_msg") {
+    if (p.type === "token_count") {
+      const total = p.info?.total_token_usage?.output_tokens;
+      if (!Number.isSafeInteger(total) || total < 0) return;
+      // A partial log window needs a baseline before we can count deltas.
+      if (state.totalOutput != null && total > state.totalOutput)
+        state.deltas.push({ time, count: total - state.totalOutput });
+      state.totalOutput = total;
+    } else if (p.type === "task_started") {
+      state.tools.clear();
+      state.progress = time;
+      state.output = null;
+    } else if (p.type === "task_complete" || p.type === "turn_aborted") {
+      state.tools.clear();
+      state.progress = null;
+      const ms = p.time_to_first_token_ms;
+      if (p.type === "task_complete" && Number.isSafeInteger(ms) && ms >= 0) {
+        state.samples.unshift({ time, ms });
+        state.samples.length = Math.min(10, state.samples.length);
+      }
+    }
+    return;
+  }
+  if (type !== "response_item") return;
+  if (["custom_tool_call", "function_call"].includes(p.type) && p.call_id) {
+    const stage = {
+      exec: "执行命令",
+      exec_command: "执行命令",
+      shell: "执行命令",
+      apply_patch: "编辑文件",
+      wait: "等待工具",
+      sleep: "定时等待",
+      spawn_agent: "启动子任务",
+      request_user_input_async: "请求确认",
+    };
+    state.tools.set(
+      p.call_id,
+      Object.hasOwn(stage, p.name) ? stage[p.name] : "工具执行",
+    );
+  } else if (
+    ["custom_tool_call_output", "function_call_output"].includes(p.type)
+  ) {
+    state.tools.delete(p.call_id);
+  } else if (
+    p.type !== "reasoning" &&
+    !(p.type === "message" && p.role === "assistant")
+  )
+    return;
+  state.progress = time;
+  state.output =
+    p.type === "message"
+      ? "已输出"
+      : p.type === "reasoning"
+        ? "推理更新"
+        : null;
+}
+
+// Keep only metadata. Re-read the incomplete final line on the next poll.
+export async function readProgress(path, prior) {
+  const file = await open(path, "r");
+  try {
+    const { size, ino } = await file.stat();
+    if (
+      prior?.ino !== ino ||
+      prior.size > size ||
+      size - prior.offset > windowBytes
+    )
+      prior = null;
+    if (prior?.size === size) return prior;
+    const start = prior?.offset ?? Math.max(0, size - windowBytes);
+    const buf = Buffer.alloc(size - start);
+    const { bytesRead } = await file.read(buf, 0, buf.length, start);
+    if (bytesRead !== buf.length) throw Error("Codex 日志长度变化");
+    const end = buf.lastIndexOf(10) + 1;
+    const state = {
+      ino,
+      size,
+      offset: start + end,
+      totalOutput: prior ? prior.totalOutput : start ? null : 0,
+      deltas: prior?.deltas.slice() ?? [],
+      tools: new Map(prior?.tools),
+      samples: prior?.samples.slice() ?? [],
+      progress: prior?.progress ?? null,
+      output: prior?.output ?? null,
+    };
+    const first = !prior && start ? buf.indexOf(10) + 1 : 0;
+    for (const line of buf.toString("utf8", first, end).split("\n"))
+      consume(state, line);
+    const cutoff = (state.deltas.at(-1)?.time ?? 0) - 30000;
+    state.deltas = state.deltas.filter(d => d.time > cutoff);
+    return state;
+  } finally {
+    await file.close();
+  }
+}
+
+export function responseStats(state, data, retries, now, started = 0) {
+  const { samples, tools, progress, output } = data;
+  const last = samples[0];
+  const sorted = samples.map((s) => s.ms).sort((a, b) => a - b);
+  const n = sorted.length;
+  const recent = retries?.filter((r) => r.time > now - 1800000);
+  const retry = recent?.[0];
+  const since = Math.max(started || 0, progress || 0);
+  let status = "空闲",
+    waiting = null,
+    alert = null,
+    attempt = null;
+  if (state === "run") {
+    if (tools.size && progress >= started)
+      status = tools.size > 1 ? "并行工具" : tools.values().next().value;
+    else if (
+      retry?.time > now - 15000 &&
+      retry.time > since &&
+      retry.time > (last?.time ?? 0)
+    ) {
+      status = alert = "刚重试";
+      attempt = retry.attempt;
+    } else if (since > 0 && since <= now && since > (last?.time ?? 0)) {
+      waiting = since;
+      const age = now - since;
+      if (age >= 30000) status = alert = "疑似卡住";
+      else if (age >= 10000) status = "响应较慢";
+      else
+        status =
+          output && progress >= started && age < 5000 ? output : "等待中";
+    } else status = "进行中";
+  } else if (state === "monitoring") status = "后台运行";
+  else if (state === "wait") status = "待确认";
+  else if (state === "fail") status = "未完成";
+  else if (state === "done" && last && now - last.time < 300000)
+    status = last.ms >= 5000 ? "较慢" : "正常";
+  return {
+    status,
+    trend: samples.map((s) => s.ms).reverse(),
+    waiting,
+    alert,
+    attempt,
+    retries: recent?.length ?? null,
+    n,
+    ms: last?.ms ?? null,
+    time: last?.time ?? null,
+    median: n ? (sorted[(n - 1) >> 1] + sorted[n >> 1]) / 2 : null,
+    p90: n ? sorted[Math.ceil(n * 0.9) - 1] : null,
+  };
+}
+
+const quote = (s) => "'" + s.replaceAll("'", "''") + "'";
+async function threads(ids) {
+  const db =
+    homedir() + "/Library/Application Support/Orca/agent-session-domain.db";
+  const codex = pathToFileURL(root + "/state_5.sqlite").href;
+  return sql(
+    db,
+    `ATTACH ${quote(codex + "?mode=ro")} AS codex;
+    SELECT r.session_id AS session,t.id,t.rollout_path AS path,t.model_provider AS provider FROM agent_session_records r
+    JOIN codex.threads t ON t.id=json_extract(r.record_json,'$.providerHandleChain[#-1].handle.threadId')
+    WHERE r.session_id IN (${ids.map(quote)}) AND json_extract(r.record_json,'$.provider')='codex'
+    AND json_extract(r.record_json,'$.location.executionHostId')='local'`,
+  );
+}
+
+async function retryEvents(rows, now) {
+  if (!rows.length) return [];
+  return sql(
+    root + "/logs_2.sqlite",
+    `SELECT thread_id AS id,
+    ts*1000+ts_nanos/1000000 AS time,
+    CASE WHEN instr(feedback_log_body,' retries=')>0 THEN
+      NULLIF(CAST(substr(feedback_log_body,instr(feedback_log_body,' retries=')+9) AS INTEGER),0)
+    END AS attempt
+    FROM logs WHERE thread_id IN (${rows.map((r) => quote(r.id))}) AND ts >= ${Math.floor(now / 1000) - 1800}
+    AND target='codex_core::responses_retry' AND instr(feedback_log_body,'request=Sampling')>0
+    ORDER BY time DESC`,
+  );
+}
+
+export function responseMonitor(
+  lookup = threads,
+  events = retryEvents,
+  read = readProgress,
+) {
+  const cache = new Map();
+  return async (targets, now = Date.now()) => {
+    const live = new Set(targets.map((t) => t.session));
+    for (const key of cache.keys()) if (!live.has(key)) cache.delete(key);
+    const due = targets.filter((t) => {
+      const prev = cache.get(t.session);
+      return (
+        !prev ||
+        prev.state !== t.state ||
+        prev.started !== t.started ||
+        ((t.state === "run" || prev.error || prev.finishing) &&
+          now - prev.checked >= 4500)
+      );
+    });
+    if (due.length) {
+      const rows = await lookup(due.map((t) => t.session));
+      const retries = await events(rows, now).catch(() => null);
+      for (const t of due) {
+        const row = rows.find((r) => r.session === t.session);
+        const prev = cache.get(t.session);
+        const entry = { state: t.state, started: t.started, checked: now };
+        cache.set(t.session, entry);
+        if (!row) continue;
+        try {
+          if (
+            typeof row.path !== "string" ||
+            !resolve(row.path).startsWith(root + "/") ||
+            !row.path.endsWith(".jsonl")
+          )
+            throw Error("Codex 日志路径异常");
+          entry.id = row.id;
+          entry.provider = row.provider;
+          entry.data = await read(
+            row.path,
+            prev?.id === row.id ? prev.data : null,
+          );
+          // Orca can report completion before the last JSONL event is flushed.
+          entry.finishing =
+            (t.state === "done" || t.state === "monitoring") &&
+            !prev?.finishing &&
+            entry.data.progress != null;
+          entry.retries = retries?.filter((r) => r.id === row.id) ?? null;
+        } catch {
+          entry.error = true;
+        }
+      }
+    }
+    let current = { status: "空闲", hint: "当前未选中对话" };
+    for (const t of targets) {
+      const entry = cache.get(t.session);
+      const result = entry?.data
+        ? responseStats(t.state, entry.data, entry.retries, now, t.started)
+        : {
+            status: "—",
+            hint: entry?.error
+              ? "Codex 日志读取失败"
+              : "仅支持已关联本地线程的 Codex 对话",
+          };
+      if (t.state === "run" && entry?.data?.deltas) {
+        const output = entry.data.deltas.reduce((sum, d) =>
+          d.time > now - 30000 && d.time <= now ? sum + d.count : sum, 0);
+        if (output) result.speed = Math.round(output / 3) / 10;
+      }
+      t.row.response = result;
+      if (t.row.active) {
+        current = result;
+        const since =
+          result.waiting ??
+          (result.status === "刚重试"
+            ? Math.max(t.started || 0, entry.data.progress || 0)
+            : null);
+        if (
+          since > 0 &&
+          now - since >= 10000 &&
+          ["custom", "openai"].includes(entry?.provider)
+        )
+          current.probeSince = since;
+      }
+      if (result.alert) t.row.networkAlert = result.alert;
+      else delete t.row.networkAlert;
+    }
+    return current;
+  };
+}
