@@ -943,13 +943,16 @@
     if (error.textContent !== msg) error.textContent = msg;
   }
   const request = (name, input = {}) => orca.plugin.request(name, input);
+  const temporarilyOpen = new Set();
   function attach(list, parent) {
     for (const x of list) {
       x.token = JSON.stringify([parent, x.key]);
       if (!ids.has(x.token)) ids.set(x.token, ++serial);
       x.id = ids.get(x.token);
-      if (x.items) attach(x.items, x.token);
-      else if (x.active) active = x;
+      if (x.items) {
+        if (temporarilyOpen.has(x.token)) x.fold = false;
+        attach(x.items, x.token);
+      } else if (x.active) active = x;
     }
   }
   let saves = Promise.resolve();
@@ -965,13 +968,10 @@
     else submitLayout({ type: "setProjectFold", projectId: p.key, folded: p.fold });
   }
   function expandGroup(p, w) {
-    if (p.fold) {
-      p.fold = false;
-      submitFold(p);
-    }
-    if (w?.fold) {
-      w.fold = false;
-      submitFold(p, w);
+    for (const group of [p, w]) {
+      if (!group?.fold) continue;
+      temporarilyOpen.add(group.token);
+      group.fold = false;
     }
   }
   // Coalesce bursts without postponing the first event indefinitely.
@@ -1141,11 +1141,17 @@
       for (const p of projects) {
         for (const w of p.items) {
           const known = knownChats.get(w.token);
-          if (previous && (known || hasCompleteLayout) &&
-              w.items.some(t => !known?.has(t.key))) {
+          if (w.tabsMissing) {
+            // null marks an existing workspace whose tabs have never loaded.
+            nextChats.set(w.token, known ?? null);
+            continue;
+          }
+          const sessions = w.items.map(t => t.sessionId ?? t.key);
+          if (previous && known !== null && (known || hasCompleteLayout) &&
+              sessions.some(id => !known?.has(id))) {
             expandGroup(p, w);
           }
-          nextChats.set(w.token, new Set(w.items.map(t => t.key)));
+          nextChats.set(w.token, new Set(sessions));
         }
       }
       knownChats = nextChats;
@@ -1711,7 +1717,7 @@
       if (op === "close" && r.closedSession)
         closing.push({ project: p, rowId: keyOf(t), session: r.closedSession });
       if (restoring) {
-        if (p === bots) expandGroup(p);
+        expandGroup(p, w);
         recentBox.close();
       }
     } catch (e) {
@@ -1765,6 +1771,7 @@
         break;
       case "fold": {
         const x = w || p;
+        temporarilyOpen.delete(x.token);
         x.fold = !x.fold;
         render();
         submitFold(p, w);
