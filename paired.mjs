@@ -161,13 +161,29 @@ export function pairedServers(connect, makeReader, changed, now = Date.now) {
     return state;
   }
 
+  // Only a session-derived reference is safe to reuse. Opaque tab IDs can
+  // be reassigned. Allow one polling interval plus a second for the refresh.
+  function cachedChat(state, project, workspace, tab) {
+    const age = now() - state.checked;
+    if (!state.data.layoutComplete || !(age >= 0 && age <= 6000)) return;
+    const p = state.data.projects.find(p => p.key === project);
+    const w = p?.items.find(w => w.key === workspace);
+    if (!w || w.tabsMissing) return;
+    const target = w.items.find(t => t.key === tab);
+    if (!target?.nativeSession || state.raw(tab) !== "agent-session:" + target.nativeSession) return;
+    const focus = !focused ? "unknown"
+      : focused.host === state.host && focused.workspace === workspace ? "same" : "other";
+    return { target, focus };
+  }
+
   function after(state, selected, workspace) {
     if (selected) focused = state ? { host: state.host, workspace } : null;
     if (!state || states.get(state.host) !== state) return;
     // Discard reads started before the mutation, including late failures.
     const next = { ...state };
+    if (!selected) next.checked = undefined;
     states.set(state.host, next);
     next.pending = refresh(next);
   }
-  return { sync, merge, route, after, dispose: () => states.clear() };
+  return { sync, merge, route, cachedChat, after, dispose: () => states.clear() };
 }

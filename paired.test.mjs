@@ -15,6 +15,7 @@ function fixture(t) {
       if (m.offline) throw Error("offline");
       if (method === "client.workspace") {
         assert.equal(id, "local");
+        if (client.windowGate) await client.windowGate;
         return client.view;
       }
       m.onRead?.(method);
@@ -36,8 +37,8 @@ function fixture(t) {
         hostScope: { omittedHostIds: id === "local" ? ["runtime:a%2F1", "runtime:b"] : [] },
       };
       if (method === "chat.inventory") return { snapshots: m.missing ? [] : [{
-        worktree: m.bot ? "folder:home" : "w", activeTabId: m.open ? "tab" : null,
-        tabs: m.open ? [{ type: "agent-session", id: "tab", sessionId: m.session,
+        worktree: m.bot ? "folder:home" : "w", activeTabId: m.open ? (m.tab ?? "tab") : null,
+        tabs: m.open ? [{ type: "agent-session", id: m.tab ?? "tab", sessionId: m.session,
           title: id, chatStatus: { state: m.state } }] : [],
       }] };
       if (method === "chat.acknowledgements") return new Map();
@@ -52,12 +53,13 @@ function fixture(t) {
         await m.onOpen?.();
         return { activated: true, worktreeId: m.replyId ?? "w", hostWindow: "none" };
       }
-      assert.equal(params.tabId, "tab");
+      assert.equal(params.tabId, m.tab ?? "tab");
       if (method === "session.tabs.close") m.open = false;
       else {
         assert.equal(method, "session.tabs.activate");
         if (m.onActivate) m.onActivate();
-        return m.reply ?? { activeTabId: "tab" };
+        return m.reply ?? { activeTabId: params.tabId, worktree: "w",
+          tabs: [{ id: params.tabId, sessionId: m.session }] };
       }
       return {};
     };
@@ -564,7 +566,7 @@ test("诊断串联配对工作区、当前窗口、聊天和统计，不记录�
   b.stats = () => { throw Object.assign(Error("private-user secret-url"), { code: "sensitive-value" }); };
   await handlers.overview({ host: "runtime:b" });
   const log = await handlers.diagnostics();
-  assert.match(log, /Project Rail 0\.2\.6/);
+  assert.match(log, /Project Rail 0\.2\.7-beta\.1/);
   assert.match(log, /select.*remote[\s\S]*unmapped[\s\S]*worktree.activate.*ok[\s\S]*window.*match[\s\S]*session.tabs.activate.*ok[\s\S]*select.*ok.*ms/);
   assert.match(log, /plugins.invokeCommand.*failed/);
   assert.doesNotMatch(log, /private-user|secret-url|sensitive-value|runtime:b|rail-paired|same|shared|demo/);
@@ -659,4 +661,75 @@ test("聊天传输保留预检、超时、取消与分段回复，不影响 CLI 
   assert.equal(parts.length, 1);
   assert.equal(parts[0][1], "readPart");
   assert.deepEqual(base.CLI_CLIENT_CAPABILITIES, ["cli"]);
+});
+
+test("配对聊天复用近期原生会话，连续点击无需等待窗口查询和远程清单", async t => {
+  const { start, handlers, client, b, writes } = fixture(t);
+  b.tab = "agent-session:same";
+  client.workspaces = [];
+  client.view = { hostId: "runtime:b", workspaceKey: "w" };
+  const dest = target((await start()).projects[2]);
+  const select = () => handlers.action({ ...dest, op: "select" });
+  assert.equal((await select()).ok, true);
+  const gate = Promise.withResolvers();
+  client.windowGate = gate.promise;
+  const next = select();
+  await settle();
+  const sent = writes.length;
+  gate.resolve();
+  assert.equal((await next).ok, true);
+  assert.equal(sent, 2);
+  assert.deepEqual(writes.map(w => w[1]), ["session.tabs.activate", "session.tabs.activate"]);
+  assert.doesNotMatch(await handlers.diagnostics(), /worktree.ps|chat.inventory/);
+});
+
+test("从原生侧栏离开后，过期焦点不会让远程回执冒充客户端切换成功", async t => {
+  const { start, handlers, client, b, writes } = fixture(t);
+  b.tab = "agent-session:same";
+  client.workspaces = [];
+  const view = { hostId: "runtime:b", workspaceKey: "w" };
+  client.view = view;
+  const dest = target((await start()).projects[2]);
+  const select = () => handlers.action({ ...dest, op: "select" });
+  assert.equal((await select()).ok, true);
+  client.view = { hostId: "local", workspaceKey: "w" };
+  b.onOpen = () => { client.view = view; };
+  assert.equal((await select()).ok, true);
+  assert.deepEqual(writes.slice(-2).map(w => w[1]), ["worktree.activate", "session.tabs.activate"]);
+  assert.doesNotMatch(await handlers.diagnostics(), /worktree.ps|chat.inventory/);
+});
+
+test("过期快照回到实时校验，阻止已换会话的标签", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 100000 });
+  const { start, handlers, client, b, writes } = fixture(t);
+  b.tab = "agent-session:same";
+  client.workspaces = [];
+  const dest = target((await start()).projects[2]);
+  t.mock.timers.tick(11000);
+  b.session = "changed";
+  const result = await handlers.action({ ...dest, op: "select" });
+  assert.equal(result.ok, false);
+  assert.deepEqual(writes, []);
+  assert.match(await handlers.diagnostics(), /chat.inventory/);
+});
+
+test("快速切换跨主机同名会话时先进入目标窗口，缺少会话回执时拒绝成功", async t => {
+  const { start, handlers, client, a, b, writes } = fixture(t);
+  a.tab = b.tab = "agent-session:same";
+  client.workspaces = [];
+  client.view = { hostId: "runtime:b", workspaceKey: "w" };
+  const { projects } = await start();
+  const select = i => handlers.action({ ...target(projects[i]), op: "select" });
+  assert.equal((await select(2)).ok, true);
+  a.onOpen = () => { client.view = { hostId: "runtime:a%2F1", workspaceKey: "w" }; };
+  assert.equal((await select(1)).ok, true);
+  assert.deepEqual(writes.map(([host, method]) => [host, method]), [
+    ["b", "session.tabs.activate"], ["a/1", "worktree.activate"], ["a/1", "session.tabs.activate"],
+  ]);
+  a.reply = { activeTabId: a.tab, worktree: "w" };
+  assert.equal((await select(1)).ok, false);
+  const log = await handlers.diagnostics();
+  assert.match(log, /cache=hit focus=other/);
+  assert.match(log, /reply tab=match workspace=match session=missing/);
+  assert.doesNotMatch(log, /worktree.ps|chat.inventory/);
 });

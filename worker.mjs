@@ -919,27 +919,29 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       // exist only on its server, without a local Host API workspace ID.
       let workspaceId = workspace, current;
       const pairedWorkspace = server && !botFolder && op !== "close";
-      let initialInventory, projection, initialWindow;
+      let initialInventory, projection, initialWindow, cached;
       if (pairedWorkspace && op === "select") {
-        // All three reads are independent. No write until all identities match.
-        const [snapshot, inventory, mapping] = await Promise.all([
-          request("worktree.ps", {}), request("chat.inventory"),
-          diagnostics.measure(log, "workspace.list", () => orca.host.call("workspace.list"))
-            .then(async list => {
-              if (!list.truncated && !list.workspaces.some(w => w.hostId === server.host))
-                initialWindow = await diagnostics.measure(log, "window.list",
-                  () => call("client.workspace", null, { signal }));
-              return list;
-            }),
-        ]);
-        current = snapshot.worktrees.find(w => w.worktreeId === workspace && !w.isArchived);
-        initialInventory = inventory;
-        projection = mapping;
+        projection = await diagnostics.measure(log, "workspace.list", () => orca.host.call("workspace.list"));
+        const unmappedHost = !projection.truncated && !projection.workspaces.some(w => w.hostId === server.host);
+        if (unmappedHost && !botChat) cached = paired.cachedChat(server, project, workspace, tab);
+        if (cached) {
+          workspaceId = null;
+          log("workspace.list unmapped cache=hit focus=" + cached.focus);
+        } else {
+          const [snapshot, inventory, view] = await Promise.all([
+            request("worktree.ps", {}), request("chat.inventory"),
+            unmappedHost ? diagnostics.measure(log, "window.list",
+              () => call("client.workspace", null, { signal })) : undefined,
+          ]);
+          current = snapshot.worktrees.find(w => w.worktreeId === workspace && !w.isArchived);
+          initialInventory = inventory;
+          initialWindow = view;
+        }
       } else if (pairedWorkspace || op === "restore" || (botFolder && op === "select")) {
         const { worktrees } = await request("worktree.ps", {});
         current = worktrees.find(w => w.worktreeId === workspace && !w.isArchived);
       }
-      if (pairedWorkspace) {
+      if (pairedWorkspace && !cached) {
         if (!current?.path || (!botChat && (current.bot || current.repoId !== project)) ||
             (botChat && op === "select" && (!botRow || current.bot?.trim() !== botRow.bot)))
           throw Error("远程工作区已变更，请刷新");
@@ -1001,7 +1003,10 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       }
       const worktree = "id:" + workspace;
       let target;
-      if (op === "select" && botFolder && botRow.backgroundSession) {
+      if (cached) {
+        target = cached.target;
+        if (target.sessionId !== expected.sessionId) throw Error("标签页已不存在或已变更");
+      } else if (op === "select" && botFolder && botRow.backgroundSession) {
         target = { sessionId: botRow.backgroundSession };
       } else if (op === "close" || op === "select") {
         const frame = (initialInventory ?? await request("chat.inventory")).snapshots.find(
@@ -1070,7 +1075,8 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           const workspaceState = match(result?.worktree, workspace);
           const sessionState = match(result?.sessionId, op === "restore" ? session : target.sessionId);
           log("reply tab=" + tabState + " workspace=" + workspaceState + " session=" + sessionState);
-          if (tabState !== "match" || workspaceState === "mismatch" || sessionState === "mismatch")
+          if (tabState !== "match" || workspaceState === "mismatch" || sessionState === "mismatch" ||
+              (cached && (workspaceState !== "match" || sessionState !== "match")))
             throw Error("远程未确认目标聊天");
         } catch (error) {
           if (server && !signal.aborted && !stopped?.()) {
@@ -1086,7 +1092,24 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       // Showing the workspace first can mark its previously selected chat as read.
       const unmapped = pairedWorkspace && workspaceId === null;
       if (op === "select" && !botFolder && !unmapped) await activateTab();
-      if (!botFolder && !(await active())) {
+      // A stale focus hint must not count as success. Keep the navigation
+      // queue occupied until both checks settle, even if one fails early.
+      async function activateAndCheckWindow() {
+        const [reply, window] = await Promise.allSettled([activateTab(), active()]);
+        if (reply.status === "rejected") throw reply.reason;
+        if (window.status === "rejected") throw window.reason;
+        return window.value;
+      }
+      let activated = false;
+      let switchWorkspace;
+      if (cached?.focus === "same") {
+        activated = await activateAndCheckWindow();
+        switchWorkspace = !activated;
+        if (switchWorkspace) log("focus changed");
+      } else {
+        switchWorkspace = !botFolder && (cached?.focus === "other" || !(await active()));
+      }
+      if (switchWorkspace) {
         const reason = stopped?.();
         if (reason) throw Error(reason);
         signal?.throwIfAborted();
@@ -1107,14 +1130,14 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
             if (i === 15 && unmapped) throw Error("当前客户端未切换到远程工作区");
             if (i === 15)
               throw Error(op === "restore" ? "已恢复对话，但工作区切换未完成" : "工作区切换未完成");
-            await delay(100);
+            await delay(cached && i === 0 ? 25 : 100);
           }
         }
-        const verify = unmapped && (op === "select" || op === "restore");
+        const verify = !cached && unmapped && (op === "select" || op === "restore");
         const [, refreshed] = await Promise.all([
           waitForWorkspace(), verify ? request("chat.inventory", { verifyAfterOpen: true }) : undefined,
         ]);
-        if (op === "select" || (unmapped && op === "restore")) {
+        if (!cached && (op === "select" || (unmapped && op === "restore"))) {
           // Mounting may restore the workspace's former tab. Check the layout
           // without the selection cached before workspace.open.
           const inventory = refreshed ?? await request("chat.inventory", { verifyAfterOpen: true });
@@ -1149,13 +1172,15 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           if (!result.focused) throw Error("Orca 未切换到 Bot 对话");
           // The public chat ID can resolve to a different native session ID.
           openedSession = result.sessionId;
+        } else if (cached) {
+          if (!activated && !(await activateAndCheckWindow())) throw Error("当前客户端未切换到远程工作区");
         } else if (op === "restore" || unmapped) {
           await activateTab();
         }
         // A remote inventory only echoes our remembered selection. The actual
         // acknowledgement above is stronger and avoids another CLI round trip.
         if (unmapped && !botChat) {
-          if (!(await active())) throw Error("当前客户端未切换到远程工作区");
+          if (!cached && !(await active())) throw Error("当前客户端未切换到远程工作区");
           log("tab match source=reply visible-tab=unknown");
           selected = true;
           return { ok: true, tab };
