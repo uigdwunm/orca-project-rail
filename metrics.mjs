@@ -106,7 +106,8 @@ export function remoteMetrics(connect, changed, now = Date.now) {
     // The native CPU figure covers Orca processes only. Never show it as host CPU.
     try {
       const { host } = await s.call("diagnostics.memory", {});
-      if (host?.totalMemory > 0 && Number.isFinite(host.totalMemory) && Number.isFinite(host.usedMemory))
+      if (count(host?.totalMemory) && host.totalMemory > 0 &&
+          count(host.usedMemory) && host.usedMemory <= host.totalMemory)
         return { mem: { total: host.totalMemory, used: host.usedMemory }, notice: "basicMetrics" };
       return { notice: "noMetrics" };
     } catch {

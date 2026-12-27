@@ -1786,6 +1786,12 @@
     if (busy) return;
     busy = true;
     const restoring = op === "restore";
+    const beforeNavigation = navigationVersion;
+    const previousActive = active;
+    if (op === "select") {
+      active = t;
+      render();
+    }
     if (restoring) {
       $("#recent-message").textContent = tr("restoring");
       for (const item of recentList.children) item.disabled = true;
@@ -1807,6 +1813,10 @@
         recentBox.close();
       }
     } catch (e) {
+      if (op === "select" && beforeNavigation === navigationVersion) {
+        active = previousActive;
+        render();
+      }
       if (restoring && recentBox.open) $("#recent-message").textContent = e.message;
       else alertUser(e.message);
     } finally {

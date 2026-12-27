@@ -17,10 +17,10 @@ function connection(host, call) {
     for (const field of ["tabId", "sessionId", "chatId"])
       if (input[field]) input[field] = raw(input[field]);
     const result = await call(method, params ? input : null, options);
-    if (method === "session.tabs.listAll")
-      return { snapshots: result.snapshots.map(s => ({
+    if (method === "chat.inventory")
+      return { ...result, snapshots: result.snapshots.map(s => ({
         worktree: key(s.worktree), activeTabId: key(s.activeTabId),
-        tabs: s.tabs?.map(t => ({ type: t.type, id: key(t.id), sessionId: key(t.sessionId) })),
+        tabs: s.tabs?.map(t => ({ type: t.type, id: key(t.id), sessionId: key(t.sessionId), hostId: t.hostId })),
       })) };
     if (method === "worktree.ps")
       return { worktrees: result.worktrees.map(w => ({
@@ -28,8 +28,6 @@ function connection(host, call) {
       })) };
     if (method === "agentSession.reveal")
       return { ...result, workspaceId: key(result.workspaceId), sessionId: key(result.sessionId) };
-    if (method === "worktree.activate")
-      return { ...result, worktreeId: key(result.worktreeId) };
     return result;
   }
   return { host, call, request, raw };
@@ -112,9 +110,10 @@ export function pairedServers(connect, makeReader, changed, now = Date.now) {
     }
     const local = [...projects, botProject].flatMap(p => p.items).find(w => w.active);
     const selection = JSON.stringify([local?.key, local?.items.find(t => t.active)?.key]);
-    if (selection !== localSelection) focused = null;
+    // Opening a paired workspace can clear the previous local selection.
+    if (local && selection !== localSelection) focused = null;
     localSelection = selection;
-    if (!states.get(focused)?.data) focused = null;
+    if (!states.get(focused?.host)?.data) focused = null;
     const missing = new Set(omitted);
     const warnings = [];
     for (const [host, state] of states) {
@@ -128,10 +127,8 @@ export function pairedServers(connect, makeReader, changed, now = Date.now) {
       for (const p of [...data.projects, data.botProject]) {
         for (const w of p.items) {
           if (w.tabsMissing) incomplete.add(w.key);
-          if (focused !== host) {
-            w.active = false;
-            for (const t of w.items) t.active = false;
-          }
+          w.active = focused?.host === host && focused.workspace === w.key;
+          if (!w.active) for (const t of w.items) t.active = false;
         }
       }
       projects.push(...data.projects);
@@ -154,8 +151,8 @@ export function pairedServers(connect, makeReader, changed, now = Date.now) {
     return state;
   }
 
-  function after(state, selected) {
-    if (selected) focused = state?.host;
+  function after(state, selected, workspace) {
+    if (selected) focused = state ? { host: state.host, workspace } : null;
     if (!state || states.get(state.host) !== state) return;
     // Discard reads started before the mutation, including late failures.
     const next = { ...state };

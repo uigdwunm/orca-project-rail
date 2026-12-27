@@ -40,26 +40,42 @@ function updateStates(entry, events, time) {
   }
 }
 
+// The CLI roster also includes bots reachable through other computers.
+// Only entries native to the queried environment can own its Bot homes.
+export function botOwners(bots) {
+  const owners = new Map();
+  for (const bot of bots) {
+    if (bot?.server != null) continue;
+    if (typeof bot?.id !== "string" || !bot.id.trim() ||
+        typeof bot.name !== "string" || !bot.name.trim())
+      throw Error("Orca CLI Bot 列表格式无效");
+    const name = bot.name.trim();
+    owners.set(name, owners.has(name) ? null : bot.id);
+  }
+  return owners;
+}
+
 export function backgroundChats(call, storage, now = Date.now, notify = () => {}, warn = () => {}) {
   const cache = new Map(), queued = new Set();
   let owners, checking, checked = -Infinity, active = 0, disposed = false;
 
-  async function ownerFor(workspace) {
+  async function ownerFor(name) {
     // One successful listing covers missing owners until the next panel poll.
-    const ttl = owners?.has(workspace) ? 60000 : 4500;
+    const ttl = owners?.get(name) ? 60000 : 4500;
     if (!owners || now() - checked >= ttl) {
       checking ??= Promise.resolve(call("bots.list", {})).then(({ bots }) => {
-        owners = new Map(bots.map(b => ["folder:" + b.folderWorkspaceId, b.id]));
+        owners = botOwners(bots);
         checked = now();
       }).finally(() => { checking = undefined; });
       await checking;
     }
-    return owners.get(workspace);
+    return owners.get(name);
   }
 
   async function refresh(entry) {
-    const botId = await ownerFor(entry.workspace);
-    if (disposed) return;
+    const botId = await ownerFor(entry.name);
+    await entry.previousSave;
+    if (disposed || cache.get(entry.workspace) !== entry) return;
     if (entry.botId && entry.botId !== botId) {
       // A reused folder must never write the new owner's IDs to the old key.
       const hadRows = entry.pending.size > 0;
@@ -70,7 +86,7 @@ export function backgroundChats(call, storage, now = Date.now, notify = () => {}
       if (hadRows) notify();
     }
     entry.botId = botId;
-    if (!botId) return;
+    if (!botId) throw Object.assign(Error("无法唯一识别 Bot，请刷新"), { code: "bot_owner_unresolved" });
     const key = "botChats-" + botId;
     let saved;
     if (!entry.rows) {
@@ -79,9 +95,9 @@ export function backgroundChats(call, storage, now = Date.now, notify = () => {}
         ids => Array.isArray(ids) && ids.every(id => typeof id === "string"),
       )) throw Error("Bot 对话记录无效");
     }
-    if (disposed) return;
+    if (disposed || cache.get(entry.workspace) !== entry) return;
     const { chats } = await call("bots.chats", { botId, excludeWorkers: true });
-    if (disposed) return;
+    if (disposed || cache.get(entry.workspace) !== entry) return;
     const rows = chatRows(chats);
     // Merge against the latest native tabs and dismissals, not the state at
     // request start. The first successful discovery establishes the baseline.
@@ -131,10 +147,18 @@ export function backgroundChats(call, storage, now = Date.now, notify = () => {}
 
   function list(w, tabs, events, resume, report, { navigation, poll } = {}) {
     const workspace = w.worktreeId;
-    let entry = cache.get(workspace);
+    const name = w.bot.trim();
+    let entry = cache.get(workspace), previousSave;
+    if (entry && entry.name !== name) {
+      if (navigation) return [];
+      queued.delete(entry);
+      previousSave = entry.writer?.dispose() ?? entry.previousSave;
+      checked = -Infinity;
+      entry = undefined;
+    }
     if (!entry) {
       if (navigation) return [];
-      entry = { workspace, pending: new Set(), states: new Map() };
+      entry = { workspace, name, previousSave, pending: new Set(), states: new Map() };
       cache.set(workspace, entry);
       poll = true;
     }
@@ -193,5 +217,10 @@ export function backgroundChats(call, storage, now = Date.now, notify = () => {}
     queued.clear();
     return Promise.all([...cache.values()].map(entry => entry.writer?.dispose()));
   }
-  return { list, dismiss, dispose, owner: workspace => owners?.get(workspace) };
+  function owner(workspace, name) {
+    const entry = cache.get(workspace);
+    if (entry?.name === name && now() - checked < 60000 && owners?.get(name) === entry.botId)
+      return entry.botId;
+  }
+  return { list, dismiss, dispose, owner };
 }

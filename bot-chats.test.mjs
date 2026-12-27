@@ -1,6 +1,55 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { register } from "./worker.mjs";
+import { register, runtime } from "./worker.mjs";
+
+test("公开 CLI 按 Bot ID 查询未关闭对话，只保留发现所需字段", async () => {
+  const row = { id: "chat", title: "日报", lastActivityAt: 123, home: false, closed: false };
+  const calls = [];
+  const call = runtime(null, async (_, args) => {
+    calls.push(args);
+    const chats = [{ ...row, lastAsked: "private", lastSaid: "private", self: true }];
+    return { stdout: JSON.stringify({ result: { chats } }) };
+  });
+  assert.deepEqual(await call("bots.chats", { botId: "owner", excludeWorkers: true }), { chats: [row] });
+  await assert.rejects(call("bots.chats", { botId: "--all" }), /Bot ID 无效/);
+  assert.deepEqual(calls, [["bot", "chats", "--bot", "owner", "--environment", "local", "--json"]]);
+});
+
+test("Bot CLI 区分有效空列表与损坏的对话快照", async () => {
+  const read = chats => runtime(null, async () => ({
+    stdout: JSON.stringify({ result: { chats } }),
+  }))("bots.chats", { botId: "owner", excludeWorkers: true });
+  assert.deepEqual(await read([]), { chats: [] });
+  for (const value of [null, {}, [null], [{ id: "chat" }], [{ id: "chat", lastActivityAt: 1, closed: "false" }]])
+    await assert.rejects(read(value), /Bot 对话/);
+});
+
+test("公开 CLI 仅在本机聚焦 Bot 对话，配对主机不接受聚焦请求", async () => {
+  for (const environment of [null, "a/1"]) {
+    const signal = new AbortController().signal;
+    const call = runtime(environment, async (_, args, options) => {
+      assert.deepEqual(args, ["bot", "chats", "open", "chat:abc", "--bot", "owner",
+        ...(!environment ? ["--focus"] : []), "--environment", environment ?? "local", "--json"]);
+      assert.equal(options.signal, signal);
+      const result = { chatId: "abc", sessionId: "native", focused: !environment, title: "private" };
+      return { stdout: JSON.stringify({ result }) };
+    });
+    const opened = await call("bots.chats.open", { bot: "owner", chatId: "chat:abc", focus: true }, { signal });
+    assert.deepEqual(opened, { sessionId: "native", focused: !environment });
+  }
+});
+
+test("CLI 返回错误对话或未确认聚焦状态时停止，不重试打开操作", async () => {
+  for (const result of [null, { chatId: "other", sessionId: "x", focused: true }, { chatId: "abc", sessionId: "x" }]) {
+    let count = 0;
+    const call = runtime(null, async () => {
+      count++;
+      return { stdout: JSON.stringify({ result }) };
+    });
+    await assert.rejects(call("bots.chats.open", { bot: "owner", chatId: "abc", focus: true }), /未确认/);
+    assert.equal(count, 1);
+  }
+});
 
 function setup(plugins = [{ pluginKey: "local.project-rail", publisher: "local", isDev: true, status: "running", panels: [{ id: "rail" }] }]) {
   const workspace = "folder:one", saved = {}, calls = [], tabs = [], agents = [], logs = [];
@@ -12,8 +61,8 @@ function setup(plugins = [{ pluginKey: "local.project-rail", publisher: "local",
     switch (method) {
       case "repo.list": return { repos: [] };
       case "worktree.ps": return { worktrees: [{ worktreeId: workspace, bot: "A", botHome: true, agents, isActive: true }] };
-      case "session.tabs.listAll": return { snapshots: [frame] };
-      case "bots.list": return { bots: [{ id: "owner", folderWorkspaceId: "one" }] };
+      case "chat.inventory": return { snapshots: [frame] };
+      case "bots.list": return { bots: [{ id: "owner", name: "A" }] };
       case "bots.chats":
         assert.deepEqual(args, { botId: "owner", excludeWorkers: true });
         return { chats };
@@ -22,10 +71,10 @@ function setup(plugins = [{ pluginKey: "local.project-rail", publisher: "local",
         frame.activeTabId = "native";
         if (!tabs.some(t => t.id === "native")) tabs.push({ id: "native", type: "agent-session", sessionId: args.chatId, title: "已读",
           chatStatus: { state: "done", mainAgent: { stateStartedAt: 1 } } });
-        return { focused: true };
+        return { focused: true, sessionId: args.chatId };
       case "plugins.list": return plugins;
       case "plugins.open": return {};
-      case "ui.get": return { ui: {} };
+      case "chat.acknowledgements": return new Map();
       case "session.tabs.close": tabs.pop(); return {};
       default: throw Error(method);
     }
@@ -112,11 +161,11 @@ test("事件早于对话记录时下轮重查，失败状态与已完成区分",
 
 test("校准时接口短暂失败不误关后台对话，其他工作区的事件不重复查询", async () => {
   const { backgroundChats } = await import("./bot-chats.mjs");
-  const workspace = "folder:w", w = { worktreeId: workspace, agents: [] };
+  const workspace = "folder:w", w = { worktreeId: workspace, bot: "B", agents: [] };
   let time = 0, reads = 0;
   const warnings = [];
   const reader = backgroundChats(async method => {
-    if (method === "bots.list") return { bots: [{ id: "b", folderWorkspaceId: "w" }] };
+    if (method === "bots.list") return { bots: [{ id: "b", name: "B" }] };
     reads++;
     if (reads === 3) throw Error("offline");
     return { chats: reads === 1 ? [] : [{ id: "id", title: "x", lastActivityAt: 10 }] };

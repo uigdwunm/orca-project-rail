@@ -19,6 +19,12 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
   const clients = new Set();
   let hostScope, worktrees, snapshots, truncated, active;
   const start = () => register({
+    host: { async call(method, { workspaceId }) {
+      assert.equal(method, "workspace.open");
+      active = workspaceId;
+      for (const w of worktrees) w.isActive = w.worktreeId === active;
+      return { opened: true };
+    } },
     storage: {
       get: async key => {
         if (key === "layoutV2" && readGate) await readGate;
@@ -36,21 +42,16 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
   }, async (method, input) => {
     if (method === "repo.list") return { repos };
     if (method === "worktree.ps") return { truncated, worktrees, hostScope };
-    if (method === "session.tabs.listAll") return { snapshots };
-    if (method === "ui.get") return { ui: {} };
+    if (method === "chat.inventory") return { snapshots };
+    if (method === "chat.acknowledgements") return new Map();
     if (method === "agentSession.reveal") {
       const { sessionId } = input;
       snapshots.push({ worktree: "a", tabs: [{ id: sessionId, sessionId, type: "agent-session" }] });
       return { ok: true, sessionId, workspaceId: "a" };
     }
-    if (method === "worktree.activate") {
-      active = input.worktree.slice(3);
-      for (const w of worktrees) w.isActive = w.worktreeId === active;
-      return { activated: true };
-    }
     if (method === "session.tabs.activate") {
       activations.push(input.tabId);
-      snapshots.find(s => s.worktree === active).activeTabId = input.tabId;
+      snapshots.find(s => s.worktree === input.worktree.slice(3)).activeTabId = input.tabId;
       return {};
     }
     throw Error(method);
@@ -188,7 +189,7 @@ test("工作区截断且无活动时间时，仅提示截断并保持标签顺�
     if (method === "repo.list") return { repos: [{ id: "p" }] };
     if (method === "worktree.ps")
       return { truncated: true, worktrees: [{ repoId: "p", worktreeId: "a", agents: [] }] };
-    if (method === "session.tabs.listAll")
+    if (method === "chat.inventory")
       return { snapshots: [{ worktree: "a", tabs: ["1", "2"].map(id => ({
         id, sessionId: id, type: "agent-session",
       })) }] };
@@ -255,7 +256,7 @@ test("有主机未返回时保护布局，全部返回后允许清理", async ()
   const read = makeReader(async method => {
     if (method === "repo.list") return { repos: [] };
     if (method === "worktree.ps") return { worktrees: [], hostScope: { omittedHostIds } };
-    if (method === "session.tabs.listAll") return { snapshots: [] };
+    if (method === "chat.inventory") return { snapshots: [] };
     throw Error(method);
   });
   assert.equal((await read()).layoutComplete, false);

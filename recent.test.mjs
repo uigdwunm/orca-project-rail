@@ -22,7 +22,7 @@ function historyFixture({ bot = false, saved = [], background } = {}) {
   const read = makeReader(async method => {
     if (method === "repo.list") return { repos: [{ id: "p", displayName: "Project" }] };
     if (method === "worktree.ps") return inventory;
-    if (method === "session.tabs.listAll") return frames;
+    if (method === "chat.inventory") return frames;
     throw Error(method);
   }, { trackRecent: history, background });
   return { read, a, b, frames, writes, inventory, dispose: history.dispose };
@@ -118,7 +118,7 @@ function navigation(storage) {
     if (method === "repo.list") return { repos: [{ id: "p" }] };
     if (method === "worktree.ps")
       return { worktrees: [{ repoId: "p", worktreeId: "a", agents: [], isActive: true }] };
-    if (method === "session.tabs.listAll") return { snapshots: [frame] };
+    if (method === "chat.inventory") return { snapshots: [frame] };
     if (method === "session.tabs.activate") {
       frame.activeTabId = params.tabId;
       return {};

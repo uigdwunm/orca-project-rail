@@ -30,7 +30,7 @@ orca plugin install uigdwunm/orca-project-rail --json
 
 ```sh
 mkdir -p .orca/dev/panel .orca/dev/media
-cp orca-plugin.json icon.png worker.mjs paired.mjs metrics.mjs platform.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
+cp orca-plugin.json icon.png worker.mjs chat-tabs.mjs paired.mjs metrics.mjs platform.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
 cp panel/index.html panel/i18n.js panel/layout-sync.js .orca/dev/panel/
 cp media/*.png .orca/dev/media/
 orca plugin dev load .orca/dev --json
@@ -51,7 +51,7 @@ orca plugin dev load .orca/dev --json
 
 本机 Orca 报告有配对服务器未返回时，插件通过已有配对在后台补查项目、工作区、已打开的原生对话和状态。面板可见时约每 5 秒刷新，离线后自动重试，缺失的对话不会因此记为关闭。快捷键最多等 400 毫秒获取远程快照，较慢的主机会在后续刷新时出现。
 
-切换、关闭和恢复操作发给对话所属主机。窗口响应由 Orca 决定，确认标签已激活不能保证当前电脑的窗口获得焦点。独立服务器的 Bot 仅列出原生标签。完整统计需要两端运行支持统计查询的 Project Rail，详见下方「顶部概览」。
+工作区切换通过当前客户端的 `workspace.open` 完成，需要 `workspace:write` 权限。配对服务器补查的工作区须在当前客户端的完整工作区列表中按主机和路径唯一匹配。插件会核对当前客户端的激活结果，失败时不会改为激活服务器窗口。打开或恢复 Bot Home 对话时使用 `orca bot chats open`，仅本机加 `--focus`。配对服务器只收到后台打开请求。如果当前客户端显示了该标签页，请手动选择。其他对话操作仍发给对话所属主机。窗口响应由 Orca 决定，确认标签已激活不能保证当前电脑的窗口获得焦点。独立服务器的 Bot 仅列出原生标签。完整统计需要两端运行支持统计查询的 Project Rail，详见下方「顶部概览」。
 
 ### 列表操作
 
@@ -87,7 +87,9 @@ orca plugin dev load .orca/dev --json
 
 概览下方平铺显示 Orca 标记为 Bot 所属工作区中当前打开的原生对话，包括 Bot 主工作区。每行标注 Bot 名称，跨工作区按最近活动时间倒序排列。对应工作区不再列入普通项目。点击切换、关闭和展开子智能体与项目对话一致。
 
-插件首次读取每个 Bot 的对话列表时记住已有会话。从此以后，新创建且没有标签页的 Bot 对话也会出现在 Bots 分组。插件通过状态事件和 bots.chats 发现后台对话，排除 Home、已关闭对话和内部 Worker。面板可见时复用约 5 秒一次的刷新，恢复显示时立即补查。状态事件只触发对应 Bot 的查询。已知 Bot 归属缓存 60 秒。暂时查不到归属时，多个 Bot 在 4.5 秒内共用同一次成功返回的归属列表，后续轮询再查。后台最多同时查询 3 个 Bot，同一个 Bot 查询未结束时跳过重复请求。结果变化时通知面板，查询失败保留已有结果，下一轮再试。插件只为这项功能保存已知和待查看的会话 ID，写入在后台合并并自动重试。
+插件用 `orca worktree ps` 返回的 Bot Home 名称匹配 `orca bot list` 中本机或指定配对主机的 Bot，排除其他设备转列的条目。名称缺失或重名时提示匹配失败。后台对话记录仍按 Bot ID 保存。
+
+插件首次读取每个 Bot 的对话列表时记住已有会话。从此以后，新创建且没有标签页的 Bot 对话也会出现在 Bots 分组。插件通过状态事件和 `orca bot chats --bot <id> --json` 发现后台对话，排除 Home、已关闭对话和内部 Worker。解析命令结果时丢弃最近一次提问和回复正文。面板可见时复用约 5 秒一次的刷新，恢复显示时立即补查。状态事件只触发对应 Bot 的查询。已知 Bot 归属缓存 60 秒。暂时查不到归属时，多个 Bot 在 4.5 秒内共用同一次成功返回的归属列表，后续轮询再查。后台最多同时查询 3 个 Bot，同一个 Bot 查询未结束时跳过重复请求。结果变化时通知面板，查询失败保留已有结果，下一轮再试。插件只为这项功能保存已知和待查看的会话 ID，写入在后台合并并自动重试。
 
 快捷键选择目标时直接使用原生标签和已发现的后台对话，不等待 Bot 列表或存储。首次加载、查询缓慢或面板隐藏期间，尚未发现的新后台对话可能暂时不参与跳转。实际打开 Bot 对话仍需 Orca 确认，未缓存归属时会查询对应 Bot。
 
@@ -105,7 +107,7 @@ Bots 随列表滚动，折叠后保留状态摘要和用量，记住折叠偏好
 
 两端均运行此版本时，插件通过 Orca 已有配对调用只读命令 `readRailMetrics`。顶部只查询所选主机的概览。列表另行按主机读取工作区和会话标识、模型用量、子智能体名称和用量、响应时间与速度。统计命令不返回对话标题、消息正文、日志路径或原始日志。网络握手探测仍限本机对话。
 
-远程插件不可用时，概览尝试显示 Orca 原生内存读数。仅有 SSH 连接时需配对 Orca 服务器才能读取统计。离线时保留选择，概览可见时自动重试，不用本机数值填补远程数据。
+远程插件统计不可用时，概览通过 `orca diagnostics memory --environment <目标> --json` 查询所选主机，仅保留内存总量和已用量。仅有 SSH 连接时需配对 Orca 服务器才能读取统计。离线时保留选择，概览可见时自动重试，不用本机数值填补远程数据。
 
 点击概览栏右侧箭头折叠或展开，偏好保存在本机。仅在面板可见且概览展开时采样，悬停可查看明细。系统指标约每 15 秒更新一次，今日 Token 和生成速度仍约每 5 秒刷新。CPU 取相邻两次采样之间的全机平均值，首次采样显示「—」，达到 80% 时显示橙色，达到 95% 时显示红色。Windows 显示物理内存使用率和用户目录所在磁盘的可用空间，隐藏热状态。macOS 内存按匿名页、有线页和压缩页扣除可清除页估算，颜色反映系统内存压力。热状态来自 macOS 的 ProcessInfo，不显示传感器温度。macOS 磁盘显示启动盘数据卷可用空间，剩余不足 10% 或 5% 时分别提示。
 
@@ -141,9 +143,11 @@ DSH 每 30 秒检查一次 ~/.dsh/sessions 下的 v3/v4 压缩日志，用 Node 
 
 ## 数据和兼容性
 
-处理本机和已配对服务器的原生聊天，不包含终端和历史归档。可见时订阅智能体状态变化（agent:read）、工作区切换、新建和移除事件，120 毫秒内的通知合并处理。每 5 秒轮询一次补齐原生标签切换等可能遗漏的变化，面板恢复显示及对话操作结束时主动刷新。同一轮中相同窗格、状态和任务的重复事件会去重。项目列表缓存 60 秒，工作区增删或首次发现未知项目 ID 时提前更新。查询后仍未列入项目的文件夹不会在每次轮询时重复触发更新。每轮从 worktree.ps 和 session.tabs.listAll 获取状态和标签，缺少未读字段时再用 ui.get 校验。工作区内的对话和合并后的 Bots 列表分别按 Orca 原生活动时间（`activity.sortAt`）从新到旧排列，无标签的后台 Bot 使用 `lastActivityAt`。时间缺失的排在末尾，时间相同的保留来源顺序。回复完成等状态变化也可能让对话上移。关闭面板停止刷新。
+处理本机和已配对服务器的原生聊天，不包含终端和历史归档。可见时订阅智能体状态变化（agent:read）、工作区切换、新建和移除事件，120 毫秒内的通知合并处理。每 5 秒轮询一次补齐原生标签切换等可能遗漏的变化，面板恢复显示及对话操作结束时主动刷新。同一轮中相同窗格、状态和任务的重复事件会去重。本机项目列表缓存 60 秒，工作区增删或首次发现未知项目 ID 时提前更新。查询后仍未列入项目的文件夹不会在每次轮询时重复触发更新。每轮通过公开命令 `orca worktree ps` 和 `orca agent list` 获取工作区状态和已打开的聊天，优先使用工作区快照里的未读标记。本机已完成或监控中的对话缺少该标记，或主回复已完成但 Orca 仍将后台监控列为工作中且未标为未读时，插件从当前配置的 `profile-state.db` 只读查询 `ui.acknowledgedAgentsByPaneKey` 的确认时间。远程对话不使用本机记录。无法读取本机记录或远程缺少标记时，显示提示并暂不标为未读。工作区内的对话和合并后的 Bots 列表分别按 Orca 原生活动时间（`activity.sortAt`）从新到旧排列，无标签的后台 Bot 使用 `lastActivityAt`。时间缺失的排在末尾，时间相同的保留来源顺序。回复完成等状态变化也可能让对话上移。关闭面板停止刷新。
 
-Node worker 以当前用户身份运行。通过 Orca 随附的 RuntimeClient 读取项目、工作区和标签快照，直接使用快照中的活动时间排序，不额外查询消息提纲或消息详情，不把消息正文发给面板。插件私有存储保存概览可见性、折叠、顺序、最近关闭记录和 Bot 对话标识。不改客户端文件。除 Orca 配对连接和上述按需 TLS 探测外，插件不主动访问外部服务。内部 Runtime 接口可能随版本变化。
+本机通过 `agent-session-domain.db` 只读查询标签 ID，按 `orca-profile-index.json` 定位当前配置的 `profiles/<id>/profile-state.db`，只读查询工作区选中的标签组和标签 ID。插件确认切换后两秒内优先使用自己的选中记录，随后按布局校准。原生标签切换可能在后续刷新时才显示。配对服务器使用 CLI 窗格标识和插件最后确认的选择，另一台设备上的手动切换不一定反映在高亮中。
+
+Node worker 以当前用户身份运行。通过公开命令 `orca repo list`、`orca worktree ps` 和 `orca plugin list` 配合 `--environment <目标> --json` 读取本机和配对主机的项目列表、工作区快照和插件列表。切换到本机 Bot 对话后，通过 `orca plugin open` 配合 `--panel rail --environment local` 恢复侧边栏面板。仍通过 Orca 随附的 RuntimeClient 执行导航操作和调用远程统计命令。插件直接使用快照中的活动时间排序，不额外查询消息提纲或消息详情，不把消息正文发给面板。插件私有存储保存概览可见性、折叠、顺序、最近关闭记录和 Bot 对话标识。不改客户端文件。除 Orca 配对连接和上述按需 TLS 探测外，插件不主动访问外部服务。内部 Runtime 接口可能随版本变化。
 
 ## 验证
 

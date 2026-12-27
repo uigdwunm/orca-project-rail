@@ -129,12 +129,21 @@ function railStrings(locale) {
     "连接失败": "Connection failed",
     "连接断开": "Disconnected",
     "探测不可用": "Probe unavailable",
+    "聊天标签 ID 暂不可用": "Chat tab IDs temporarily unavailable",
+    "聊天标签布局暂不可用": "Chat tab layout temporarily unavailable",
+    "Orca CLI 读取聊天列表失败": "Orca CLI could not list chats.",
+    "Orca 聊天列表不完整": "Incomplete Orca chat list",
+    "Orca 聊天记录无效": "Invalid Orca chat entry",
+    "无法识别聊天标签": "Could not identify the chat tab",
     "工作区列表被截断": "Workspace list truncated",
     "部分主机的工作区未返回": "Some hosts did not return their workspaces",
+    "本机已读状态暂不可用": "Local read status unavailable",
     "远程已读状态暂不可用": "Remote read status unavailable",
     "部分远程统计不可用": "Some remote metrics are unavailable",
     "远程主机暂不可用": "Remote host unavailable",
-    "远程主机没有可用窗口": "No window available on the remote host",
+    "远程工作区已变更，请刷新": "Remote workspace changed. Please refresh.",
+    "当前客户端无法唯一识别此远程工作区": "This client could not uniquely identify the remote workspace.",
+    "当前客户端未打开工作区": "This client did not open the workspace.",
     "子任务状态读取失败，沿用原生对话状态": "Subtask status unavailable. Showing Orca status.",
     "Bot 对话记录尚未保存": "Bot chat history not saved yet",
     "最近关闭记录尚未保存": "Recently closed chats not saved yet",
@@ -161,13 +170,19 @@ function railStrings(locale) {
     "未能确认关闭，请查看原生标签页": "Close unconfirmed. Check the tab in Orca.",
     "已恢复对话，但工作区切换未完成": "Chat restored. Could not switch workspaces.",
     "工作区切换未完成": "Could not switch workspaces",
+    "无法唯一识别 Bot，请刷新": "Could not uniquely identify the bot. Please refresh.",
     "Bot 工作区已变更，请刷新": "Bot workspace changed. Please refresh.",
+    "已请求打开远程 Bot 对话，请在当前客户端手动选择标签页": "Remote bot chat requested. Select its tab on this client.",
+    "Orca CLI 打开 Bot 对话失败": "Orca CLI could not open the bot chat.",
+    "Orca CLI 未确认目标 Bot 对话": "Orca CLI did not confirm the requested bot chat.",
+    "Bot 或对话 ID 无效": "Invalid bot or chat ID.",
     "Orca 未切换到 Bot 对话": "Orca could not open the bot chat",
     "对话未切换，请重试": "Could not switch chats. Try again.",
   };
   function message(value) {
     if (zh || !value) return value;
     return value.split(" · ").map(part => Object.hasOwn(messages, part) ? messages[part] : part
+      .replace(/ · 无法唯一识别 Bot，请刷新$/, " — Could not uniquely identify the bot. Please refresh.")
       .replace(/ 后台对话刷新失败（(.+)）$/, " — Background chat refresh failed ($1)")
       .replace(/^最近关闭记录读写失败（(.+)）$/, "Chat history unavailable ($1)")
       .replace(/^Orca 操作失败（(.+)）$/, "Orca action failed ($1)")

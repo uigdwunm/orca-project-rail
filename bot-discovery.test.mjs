@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { register } from "./worker.mjs";
+import { botOwners } from "./bot-chats.mjs";
+import { register, runtime } from "./worker.mjs";
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 function fixture(count = 1, delay = async () => {}) {
-  const bots = Array.from({ length: count }, (_, i) => ({ id: "b" + i, folderWorkspaceId: "w" + i }));
+  const bots = Array.from({ length: count }, (_, i) => ({ id: "b" + i, name: "b" + i }));
   const worktrees = [{ worktreeId: "p", repoId: "p", agents: [], isActive: true },
-    ...bots.map(b => ({ worktreeId: "folder:" + b.folderWorkspaceId, botHome: true, bot: b.id, agents: [] }))];
+    ...bots.map((b, i) => ({ worktreeId: "folder:w" + i, botHome: true, bot: b.name, agents: [] }))];
   const frames = worktrees.map(w => ({ worktree: w.worktreeId, tabs: [] }));
   frames[0].tabs = ["a", "b"].map(id => ({ id, sessionId: id, type: "agent-session",
     chatStatus: { state: id === "b" ? "waiting" : "idle" } }));
@@ -28,7 +29,7 @@ function fixture(count = 1, delay = async () => {}) {
     switch (method) {
       case "repo.list": return { repos: [{ id: "p", displayName: "P" }] };
       case "worktree.ps": return { worktrees };
-      case "session.tabs.listAll": return { snapshots: frames };
+      case "chat.inventory": return { snapshots: frames };
       case "session.tabs.activate": frames[0].activeTabId = p.tabId; return {};
       case "bots.list": return { bots };
       case "bots.chats": return { chats: chats[Number(p.botId.slice(1))] };
@@ -197,7 +198,7 @@ test("缺少归属的 Bot 共用一轮查询，下一轮恢复后继续发现后
     await f.snapshot({ events: [{ workspace: "folder:w1", id: "x", state: "working" }] });
     await settle();
     assert.equal(ownerReads(), 1);
-    f.bots.push({ id: "b1", folderWorkspaceId: "w1" });
+    f.bots.push({ id: "b1", name: "b1" });
     f.chats.push([]);
     t.mock.timers.tick(5000);
     await poll();
@@ -244,4 +245,56 @@ test("Bot 保存失败不阻止记录原生关闭和后台移除，重试成功�
   assert.equal(attempts, 3);
   assert.equal(recovered.warning, "");
   assert.deepEqual(recovered.bots.recent, failed.bots.recent);
+});
+
+test("公开 Bot 列表只匹配查询主机的唯一名称，不混用其他设备上的同名 Bot", async () => {
+  for (const environment of [null, "a/1"]) {
+    const call = runtime(environment, async (_, args) => {
+      assert.deepEqual(args, ["bot", "list", "--environment", environment ?? "local", "--json"]);
+      const bots = [
+        { id: "other", name: "日报", server: { on: "remote" } },
+        { id: "owner", name: "日报" },
+        { id: "remote-only", name: "消息", server: { on: "remote" } },
+      ];
+      return { stdout: JSON.stringify({ result: { bots } }) };
+    });
+    assert.deepEqual([...botOwners((await call("bots.list")).bots)], [["日报", "owner"]]);
+  }
+  assert.throws(() => botOwners([{ id: "owner" }]), /列表格式无效/);
+});
+
+test("同一主机重名时给出提示，不读取或打开错误的对话", async t => {
+  const f = fixture();
+  t.after(f.dispose);
+  f.bots.push({ id: "b1", name: "b0" });
+  f.frames[1].tabs.push({ id: "tab", type: "agent-session", sessionId: "chat" });
+  await f.snapshot({ poll: true });
+  await settle();
+  assert.match((await f.snapshot()).warning, /无法唯一识别 Bot/);
+  const result = await f.action({ project: "bots", workspace: "folder:w0", tab: "tab", op: "select" });
+  assert.match(result.error, /无法唯一识别 Bot/);
+  assert.ok(f.calls.every(([method]) => method === "bots.list"));
+});
+
+test("Bot 改名立即重查，删除重建后按新 ID 建立基线", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000000 });
+  const f = fixture();
+  t.after(f.dispose);
+  const poll = async () => {
+    await f.snapshot({ poll: true });
+    await settle();
+  };
+  await poll();
+  f.worktrees[1].bot = f.bots[0].name = "日报";
+  await poll();
+  assert.equal(f.calls.filter(([m]) => m === "bots.list").length, 2);
+  f.chats[0].push({ id: "old", title: "旧对话", lastActivityAt: 1 });
+  await poll();
+  assert.equal((await f.snapshot()).bots.items.length, 1);
+  f.bots[0].id = "b1";
+  f.chats.push([{ id: "initial", title: "新基线", lastActivityAt: 2 }]);
+  t.mock.timers.tick(60000);
+  await poll();
+  assert.deepEqual(f.calls.at(-1), ["bots.chats", "b1"]);
+  assert.deepEqual((await f.snapshot()).bots.items, []);
 });

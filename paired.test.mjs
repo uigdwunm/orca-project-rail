@@ -1,7 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as settle } from "node:timers/promises";
-import { register } from "./worker.mjs";
+import { register, runtime } from "./worker.mjs";
+import { remoteMetrics } from "./metrics.mjs";
 
 function fixture(t) {
   const handlers = {}, writes = [];
@@ -18,18 +19,23 @@ function fixture(t) {
       }] : [];
       if (method === "plugins.invokeCommand") return m.stats(params.args.section);
       if (method === "diagnostics.memory") return { host: { totalMemory: 80, usedMemory: 20 } };
+      if (method === "bots.list") return { bots: [{ name: "日报", id: "owner" }] };
+      if (method === "bots.chats.open") {
+        writes.push([id, method, params]);
+        return { focused: false, sessionId: m.session };
+      }
       if (method === "repo.list") return { repos: [{ id: "p", displayName: "demo" }] };
       if (method === "worktree.ps") return {
-        worktrees: [{ worktreeId: "w", repoId: "p", isActive: m.active, agents: [] }],
+        worktrees: [{ worktreeId: m.bot ? "folder:home" : "w", repoId: "p",
+          ...(m.bot && { botHome: true, bot: "日报" }), path: "/shared", isActive: m.active, agents: [] }],
         hostScope: { omittedHostIds: id === "local" ? ["runtime:a%2F1", "runtime:b"] : [] },
       };
-      if (method === "session.tabs.listAll") return { snapshots: m.missing ? [] : [{
-        worktree: "w", activeTabId: m.open ? "tab" : null,
+      if (method === "chat.inventory") return { snapshots: m.missing ? [] : [{
+        worktree: m.bot ? "folder:home" : "w", activeTabId: m.open ? "tab" : null,
         tabs: m.open ? [{ type: "agent-session", id: "tab", sessionId: m.session,
           title: id, chatStatus: { state: m.state } }] : [],
       }] };
-      if (method === "ui.get" && m.noUI) throw Error("unsupported");
-      if (method === "ui.get") return { ui: {} };
+      if (method === "chat.acknowledgements") return new Map();
       writes.push([id, method, params]);
       if (method === "agentSession.reveal") {
         assert.equal(params.sessionId, "same");
@@ -37,10 +43,6 @@ function fixture(t) {
         return { ok: true, workspaceId: "w", sessionId: "same" };
       }
       assert.equal(params.worktree, "id:w");
-      if (method === "worktree.activate") {
-        m.active = true;
-        return { activated: true, worktreeId: "w", hostWindow: m.window ?? "requested" };
-      }
       assert.equal(params.tabId, "tab");
       if (method === "session.tabs.close") m.open = false;
       else assert.equal(method, "session.tabs.activate");
@@ -49,7 +51,25 @@ function fixture(t) {
     return m;
   }
   const local = machine("local", "idle"), a = machine("a/1", "waiting"), b = machine("b", "working");
+  const client = {
+    current: "w",
+    workspaces: [
+      { hostId: "local", path: "/shared", id: "w" },
+      { hostId: "runtime:a%2F1", path: "/shared", id: "identity:a" },
+      { hostId: "runtime:b", path: "/shared", id: "identity:b" },
+    ],
+    async call(method, params) {
+      if (method === "workspace.list") return { workspaces: client.workspaces, truncated: client.truncated };
+      if (method === "workspace.readContext") return { workspaceId: client.current };
+      assert.equal(method, "workspace.open");
+      writes.push(["local", method, params]);
+      if (!client.denied && !client.ignore) client.current = params.workspaceId;
+      local.active = client.current === "w";
+      return { opened: !client.denied };
+    },
+  };
   const dispose = register({
+    host: client,
     panels: { handle, post() {} }, commands: { register: handle },
     storage: { async get() {}, async set() {} },
   }, local.call, null, null, {
@@ -69,7 +89,7 @@ function fixture(t) {
     await read();
     return refresh();
   }
-  return { handlers, writes, read, start, refresh, a, b };
+  return { handlers, writes, read, start, refresh, a, b, client };
 }
 
 function target(p) {
@@ -85,7 +105,7 @@ test("配对服务器同 ID 隔离，快捷键跨主机切换和回退", async t
   for (const key of ["project", "workspace", "tab"])
     assert.equal(new Set(projects.map(p => target(p)[key])).size, 3);
   assert.equal(await handlers.nextUnread(), "Chat switched");
-  assert.deepEqual(writes.map(w => w[0]), ["a/1", "a/1"]);
+  assert.deepEqual(writes.map(w => w[0]), ["a/1", "local"]);
   assert.deepEqual((await read()).projects.map(p => p.items[0].items[0].active), [false, true, false]);
   assert.equal(await handlers.previousChat(), "Chat switched");
   assert.equal(writes.at(-1)[0], "local");
@@ -104,8 +124,8 @@ test("只关闭、恢复目标服务器的会话，拒绝过期标签和跨主�
   const closed = (await read()).projects;
   assert.deepEqual(closed.map(p => p.recent.length), [0, 0, 1]);
   assert.equal((await handlers.action({ ...dest, op: "restore", session: closed[2].recent[0].session })).ok, true);
-  assert.deepEqual(writes.map(w => w[1]), ["session.tabs.close", "agentSession.reveal", "worktree.activate", "session.tabs.activate"]);
-  assert.ok(writes.every(w => w[0] === "b"));
+  assert.deepEqual(writes.map(w => w[1]), ["session.tabs.close", "agentSession.reveal", "workspace.open", "session.tabs.activate"]);
+  assert.deepEqual(writes.map(w => w[0]), ["b", "b", "local", "b"]);
   assert.equal((await read()).projects[2].recent.length, 0);
 });
 
@@ -133,7 +153,7 @@ test("离线与标签缺失不会误记关闭，慢主机不阻塞其他主机�
 test("面板尚未打开时首次快捷键也能找到远程等待项", async t => {
   const { handlers, writes } = fixture(t);
   assert.equal(await handlers.nextUnread(), "Chat switched");
-  assert.deepEqual(writes.map(w => w[0]), ["a/1", "a/1"]);
+  assert.deepEqual(writes.map(w => w[0]), ["a/1", "local"]);
 });
 
 test("慢服务器不阻塞快捷键选择其他服务器，响应后补齐列表", async t => {
@@ -152,19 +172,51 @@ test("慢服务器不阻塞快捷键选择其他服务器，响应后补齐列�
 
 test("远程已读接口不可用仍可看见对话，不误报未读", async t => {
   const { start, a } = fixture(t);
-  a.noUI = true;
   a.state = "done";
   const data = await start();
   assert.match(data.warning, /远程已读状态暂不可用/);
   assert.equal(data.projects[1].items[0].items[0].unread, false);
 });
 
-test("无窗口的服务器不会误报工作区切换成功，仍可确认原生标签", async t => {
-  const { start, a, handlers } = fixture(t);
-  a.window = "none";
+test("打开配对工作区只切换当前客户端，独立于服务器的激活状态", async t => {
+  const { start, a, handlers, client, writes, read } = fixture(t);
+  a.active = false;
+  const dest = target((await start()).projects[1]);
+  assert.equal((await handlers.action({ ...dest, op: "open" })).ok, true);
+  assert.deepEqual(writes, [["local", "workspace.open", { workspaceId: "identity:a" }]]);
+  assert.equal(client.current, "identity:a");
+  assert.equal(a.active, false);
+  assert.equal((await read()).projects[1].items[0].active, true);
+  assert.equal((await handlers.action({ ...dest, op: "open" })).ok, true);
+  assert.equal(writes.length, 1);
+});
+
+test("本机缺少配对工作区或匹配不唯一时不切换工作区或标签", async t => {
+  const { start, handlers, client, writes } = fixture(t);
+  const dest = target((await start()).projects[1]);
+  client.truncated = true;
+  assert.match((await handlers.action({ ...dest, op: "open" })).error, /无法唯一识别/);
+  client.truncated = false;
+  const [row] = client.workspaces.splice(1, 1);
+  assert.match((await handlers.action({ ...dest, op: "select" })).error, /无法唯一识别/);
+  client.workspaces.push(row, { ...row, id: "duplicate" });
+  assert.match((await handlers.action({ ...dest, op: "open" })).error, /无法唯一识别/);
+  assert.deepEqual(writes, []);
+});
+
+test("服务器已激活且客户端返回 opened，仍须确认客户端实际切换", async t => {
+  const { start, handlers, client } = fixture(t);
+  client.ignore = true;
+  const dest = target((await start()).projects[1]);
+  assert.match((await handlers.action({ ...dest, op: "open" })).error, /工作区切换未完成/);
+});
+
+test("本机拒绝打开时不向配对主机回退", async t => {
+  const { start, handlers, client, writes } = fixture(t);
+  client.denied = true;
   const dest = target((await start()).projects[1]);
   assert.equal((await handlers.action({ ...dest, op: "open" })).ok, false);
-  assert.equal((await handlers.action({ ...dest, op: "select" })).ok, true);
+  assert.deepEqual(writes, [["local", "workspace.open", { workspaceId: "identity:a" }]]);
 });
 
 test("顶部主机手动指定，项目、同 ID 对话、子智能体及速度始终匹配所属服务器", async t => {
@@ -198,6 +250,24 @@ test("顶部主机手动指定，项目、同 ID 对话、子智能体及速度�
   assert.equal((await handlers.overview({ host: "runtime:b" })).cpu, 49);
 });
 
+test("统计插件不可用时只向所选配对环境查询 CLI 内存，不转发进程信息", async () => {
+  const calls = [];
+  let host = { totalMemory: 100, usedMemory: 0, cpu: 90 };
+  const metrics = remoteMetrics(id => runtime(id, async (_, args) => {
+    calls.push(args);
+    const result = args[0] === "plugin" ? { plugins: [] } : { host, processes: ["private"] };
+    return { stdout: JSON.stringify({ result }) };
+  }));
+  const read = () => metrics.overview("runtime:a%2F1");
+  assert.deepEqual(await read(), { notice: "basicMetrics", mem: { total: 100, used: 0 } });
+  assert.deepEqual(calls, [
+    ["plugin", "list", "--environment", "a/1", "--json"],
+    ["diagnostics", "memory", "--environment", "a/1", "--json"],
+  ]);
+  for (host of [null, { totalMemory: 100, usedMemory: -1 }, { totalMemory: 100, usedMemory: 101 }])
+    assert.deepEqual(await read(), { notice: "noMetrics" });
+});
+
 test("未安装插件只用远端原生内存，离线或无效主机不回退到本机", async t => {
   const { handlers, a } = fixture(t);
   const remote = () => handlers.overview({ host: "runtime:a%2F1" });
@@ -220,4 +290,19 @@ test("统计命令只提供本机统计字段，不转发配对主机、对话�
   assert.ok(!("path" in data.chats[0]));
   assert.ok(!("probeSince" in (data.chats[0].response ?? {})));
   assert.ok(!JSON.stringify(data).includes("demo"));
+});
+
+test("远程 Bot 打开请求不聚焦主机、不误报本机切换，也不触发快捷键回退", async t => {
+  const { a, start, handlers, writes, client } = fixture(t);
+  a.bot = true;
+  const { bots } = await start();
+  const [row] = bots.items;
+  const result = await handlers.action({ op: "select", project: bots.key, workspace: row.workspace, tab: row.key });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /手动选择/);
+  assert.equal(await handlers.nextUnread(), result.error);
+  assert.equal(client.current, "w");
+  assert.deepEqual(writes, Array(2).fill(["a/1", "bots.chats.open", {
+    bot: "owner", chatId: "same", focus: false,
+  }]));
 });

@@ -1,7 +1,8 @@
+import { chatInventory, coversHost, readAcknowledgements } from "./chat-tabs.mjs";
 import { metricsCommand, remoteMetrics } from "./metrics.mjs";
 import { pairedServers } from "./paired.mjs";
 import { createLayout } from "./layout.mjs";
-import { backgroundChats } from "./bot-chats.mjs";
+import { backgroundChats, botOwners } from "./bot-chats.mjs";
 import { networkReader } from "./network.mjs";
 import { responseMonitor } from "./response.mjs";
 import { execFile } from "node:child_process";
@@ -15,11 +16,137 @@ import { overviewReader } from "./overview.mjs";
 import { paths } from "./platform.mjs";
 import { loadUsage, sharedUsage, usageTracker, sql } from "./usage.mjs";
 
-export function runtime(environment = null) {
-  const { RuntimeClient } = createRequire(import.meta.url)(paths.client);
-  const client = new RuntimeClient(paths.profile, environment ? 3500 : 8000, null, environment);
-  return async (method, params = null, options) =>
-    (await client.call(method, params, options)).result;
+const runCli = promisify(execFile);
+
+function projectList({ repos } = {}) {
+  if (!Array.isArray(repos) || repos.some(r =>
+    typeof r?.id !== "string" || !r.id || typeof r.displayName !== "string" ||
+    !Number.isFinite(r.addedAt) ||
+    (r.executionHostId != null && typeof r.executionHostId !== "string") ||
+    (r.connectionId != null && typeof r.connectionId !== "string") ||
+    (r.hidden != null && typeof r.hidden !== "boolean") ||
+    (r.hiddenFromSidebar != null && typeof r.hiddenFromSidebar !== "boolean")
+  )) throw Error("Orca CLI 项目列表格式无效");
+  return { repos };
+}
+
+function workspaceSnapshot(result) {
+  const { worktrees, hostScope, truncated } = result ?? {};
+  const omitted = hostScope?.omittedHostIds;
+  if (!Array.isArray(worktrees) ||
+    (truncated !== undefined && typeof truncated !== "boolean") ||
+    (omitted !== undefined && (!Array.isArray(omitted) || omitted.some(id => typeof id !== "string"))) ||
+    worktrees.some(w =>
+      typeof w?.worktreeId !== "string" || !w.worktreeId ||
+      typeof w.repoId !== "string" || !w.repoId ||
+      typeof w.isActive !== "boolean" || typeof w.isArchived !== "boolean" ||
+      !Array.isArray(w.agents) || w.agents.some(a => !a || typeof a !== "object")
+    )
+  ) throw Error("Orca CLI 工作区快照格式无效");
+  return { worktrees, hostScope, truncated };
+}
+
+export function runtime(environment = null, execute = runCli) {
+  const timeout = environment ? 3500 : 8000;
+  async function callCli(args, label, signal) {
+    try {
+      const { stdout } = await execute(
+        paths.cli, [...args, "--environment", environment ?? "local", "--json"],
+        { timeout, signal, windowsHide: true, maxBuffer: 8 * 1024 * 1024 },
+      );
+      return JSON.parse(stdout)?.result ?? undefined;
+    } catch (cause) {
+      signal?.throwIfAborted();
+      throw Error("Orca CLI " + label + "失败", { cause });
+    }
+  }
+
+  const inventory = chatInventory(environment === null);
+  let client;
+  return async (method, params = null, options) => {
+    if (method === "chat.acknowledgements")
+      return environment === null ? readAcknowledgements() : null;
+    if (method === "chat.inventory")
+      return inventory.read(() => callCli(["agent", "list"], "读取聊天列表", options?.signal), params);
+    if (method === "repo.list")
+      return projectList(await callCli(["repo", "list"], "读取项目列表", options?.signal));
+    // Keep the default host scope. --since would merge separately routed paired servers.
+    if (method === "worktree.ps")
+      return workspaceSnapshot(await callCli(["worktree", "ps"], "读取工作区快照", options?.signal));
+    if (method === "bots.list") {
+      const result = await callCli(["bot", "list"], "Bot 列表", options?.signal);
+      if (!Array.isArray(result?.bots)) throw Error("Orca CLI Bot 列表格式无效");
+      return { bots: result.bots };
+    }
+    if (method === "bots.chats") {
+      const botId = params?.botId;
+      if (typeof botId !== "string" || !botId.trim() || botId.startsWith("-"))
+        throw Error("Bot ID 无效");
+      // The CLI excludes workers by default. Omit --all to keep closed chats out.
+      const result = await callCli(["bot", "chats", "--bot", botId], "读取 Bot 对话", options?.signal);
+      if (!Array.isArray(result?.chats)) throw Error("Orca CLI Bot 对话列表格式无效");
+      const chats = result.chats.map(chat => {
+        if (typeof chat?.id !== "string" || !chat.id.trim() || !Number.isFinite(chat.lastActivityAt) ||
+            (chat.title != null && typeof chat.title !== "string") ||
+            (chat.home != null && typeof chat.home !== "boolean") ||
+            (chat.closed != null && typeof chat.closed !== "boolean"))
+          throw Error("Orca CLI Bot 对话信息无效");
+        const { id, title, lastActivityAt, home, closed } = chat;
+        return { id, title, lastActivityAt, home, closed };
+      });
+      return { chats };
+    }
+    if (method === "bots.chats.open") {
+      const { bot, chatId, focus } = params ?? {};
+      if ([bot, chatId].some(id => typeof id !== "string" || !id.trim() || id.startsWith("-")))
+        throw Error("Bot 或对话 ID 无效");
+      const args = ["bot", "chats", "open", chatId, "--bot", bot];
+      // --focus targets the host window, never the paired client.
+      if (environment === null && focus === true) args.push("--focus");
+      const result = await callCli(args, "打开 Bot 对话", options?.signal);
+      if (result?.chatId !== chatId.replace(/^chat:/, "") || typeof result.focused !== "boolean" ||
+          typeof result.sessionId !== "string" || !result.sessionId)
+        throw Error("Orca CLI 未确认目标 Bot 对话");
+      if (environment === null && result.focused) inventory.remember(null, null, result.sessionId);
+      return { focused: result.focused, sessionId: result.sessionId };
+    }
+    if (method === "diagnostics.memory") {
+      const result = await callCli(["diagnostics", "memory"], "读取主机内存", options?.signal);
+      const { totalMemory, usedMemory } = result?.host ?? {};
+      return { host: { totalMemory, usedMemory } };
+    }
+    if (method === "plugins.list") {
+      const result = await callCli(["plugin", "list"], "读取插件列表", options?.signal);
+      const plugins = result?.plugins;
+      if (!Array.isArray(plugins) || plugins.some(p =>
+        typeof p?.pluginKey !== "string" || !p.pluginKey ||
+        (p.status === "running" && [p.panels, p.commands].some(items =>
+          items != null && (!Array.isArray(items) || items.some(item => typeof item?.id !== "string"))
+        ))
+      )) throw Error("Orca CLI 插件列表格式无效");
+      return plugins;
+    }
+    if (method === "plugins.open") {
+      const { pluginKey, panelId } = params ?? {};
+      if (environment !== null || panelId !== "rail" ||
+          typeof pluginKey !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._-]*\.project-rail$/.test(pluginKey))
+        throw Error("仅可恢复本机 Project Rail 面板");
+      const result = await callCli(
+        ["plugin", "open", pluginKey, "--panel", panelId], "恢复项目导航", options?.signal,
+      );
+      if (result?.kind !== "panel" || result.pluginKey !== pluginKey || result.panelId !== panelId)
+        throw Error("Orca CLI 未确认项目导航面板");
+      return result;
+    }
+    if (!client) {
+      const { RuntimeClient } = createRequire(import.meta.url)(paths.client);
+      client = new RuntimeClient(paths.profile, timeout, null, environment);
+    }
+    const result = (await client.call(method, params, options)).result;
+    if (method === "session.tabs.activate" && result?.activeTabId === params.tabId)
+      inventory.remember(params.worktree.slice(3), params.tabId);
+    return result;
+  };
 }
 
 function isMonitoring(status) {
@@ -70,7 +197,7 @@ export async function readDispatches(db = paths.orchestration) {
 }
 
 async function listHosts() {
-  const { stdout } = await promisify(execFile)(
+  const { stdout } = await runCli(
     paths.cli, ["host", "list", "--json"], { timeout: 2500, windowsHide: true },
   );
   const hosts = JSON.parse(stdout).result?.hosts;
@@ -150,9 +277,9 @@ export function makeReader(call, {
   return async function read({ structure = false, events = [], resume = false, poll = false, navigation = false, pairedSnapshot = false, exportStats = false } = {}) {
     // worktree.ps also carries active workspace, activity order and per-pane unread.
     const reload = structure || !catalog || now() - catalog.checked >= 60000;
-    const [{ worktrees, truncated, hostScope }, { snapshots }, tasks] = await Promise.all([
+    const [{ worktrees, truncated, hostScope }, inventory, tasks] = await Promise.all([
       call("worktree.ps", {}),
-      call("session.tabs.listAll"),
+      call("chat.inventory"),
       dispatches(navigation || structure || resume),
       reload ? loadProjects() : null,
     ]);
@@ -167,17 +294,22 @@ export function makeReader(call, {
     const bots = { key: "bots", name: "Bots", items: [] };
     const botProject = { key: bots.key, items: [] };
     const byProject = new Map(projects.map((p) => [p.key, p]));
+    const { snapshots } = inventory;
     const byWorkspace = new Map(snapshots.map((s) => [s.worktree, s]));
     const titles = new Map();
     if (tasks?.parents?.size)
       for (const snapshot of snapshots)
         for (const tab of snapshot.tabs || [])
           if (tab.sessionId) titles.set(tab.sessionId, tab.title);
-    let ui, unreadUnavailable = false;
+    let acknowledgements, remoteReadWarning = false;
     const targets = [];
     const incompleteWorkspaces = new Set();
     const omitted = hostScope?.omittedHostIds ?? [];
     let warning = truncated ? "工作区列表被截断" : "";
+    if (inventory.tabIdsUnavailable)
+      warning = [warning, "聊天标签 ID 暂不可用"].filter(Boolean).join(" · ");
+    if (inventory.layoutUnavailable)
+      warning = [warning, "聊天标签布局暂不可用"].filter(Boolean).join(" · ");
     if (tasks === null)
       warning = [warning, "子任务状态读取失败，沿用原生对话状态"].filter(Boolean).join(" · ");
     for (const w of worktrees) {
@@ -201,20 +333,25 @@ export function makeReader(call, {
       };
       (bot ? botProject : p).items.push(group);
       // A missing frame does not confirm that all native tabs closed.
-      const tabs = Array.isArray(s?.tabs) ? s.tabs : null;
-      if (!tabs) {
+      const covered = coversHost(inventory, w.hostId ?? remoteHost ?? "local") &&
+        !w.agents.some(a => a.paneKey?.startsWith("structured-agent-session-") &&
+          !s?.tabs.some(t => a.paneKey.startsWith("structured-agent-session-" + t.sessionId + ":")));
+      const tabs = Array.isArray(s?.tabs) ? s.tabs : covered ? [] : null;
+      if (!tabs || (inventory.complete && !covered)) {
         group.tabsMissing = true;
         incompleteWorkspaces.add(w.worktreeId);
       }
       const chats = (tabs ?? []).filter(
         (t) => t.type === "agent-session" && t.sessionId,
       );
-      if (background && bot && w.botHome) {
+      if (background && bot && w.botHome && !remoteHost) {
         const warn = (readError, saveWarning) => {
           if (readError) incompleteWorkspaces.add(w.worktreeId);
           warning = [
             warning,
-            readError && bot + " 后台对话刷新失败（" + (readError.code || "本地记录") + "）",
+            readError && (readError.code === "bot_owner_unresolved"
+              ? bot + " · 无法唯一识别 Bot，请刷新"
+              : bot + " 后台对话刷新失败（" + (readError.code || "本地记录") + "）"),
             saveWarning && bot + " · " + saveWarning,
           ].filter(Boolean).join(" · ");
         };
@@ -229,28 +366,41 @@ export function makeReader(call, {
         const a = t.background ? t.chatStatus : w.agents.find((a) =>
           a.paneKey?.startsWith("structured-agent-session-" + t.sessionId + ":"),
         );
-        const status = t.chatStatus ?? a;
+        const status = t.chatStatus ?? a ?? { state: t.agentState };
         const parent = !remoteHost && tasks?.parents?.get(t.sessionId);
         let unread = parent ? false : t.background ? true : a?.activity?.unread;
+        // Orca suppresses automatic unread while the overall agent is still working.
+        // A completed main reply can still be newer than the local read mark.
+        if (unread === false && !parent && !pairedSnapshot && !remoteHost &&
+            status?.state === "working" && status.workingMode === "monitoring" &&
+            status.mainAgent?.state === "done" && status.mainAgent.stateStartedAt > 0)
+          unread = undefined;
         if ((status?.state === "done" || isMonitoring(status)) && typeof unread !== "boolean") {
-          try {
-            ui ??= (await call("ui.get")).ui;
-          } catch (error) {
-            if (!pairedSnapshot) throw error;
-            ui = {};
-            unreadUnavailable = true;
-            warning = [warning, "远程已读状态暂不可用"].filter(Boolean).join(" · ");
+          if (pairedSnapshot || remoteHost) {
+            if (!remoteReadWarning)
+              warning = [warning, "远程已读状态暂不可用"].filter(Boolean).join(" · ");
+            remoteReadWarning = true;
+            unread = false;
+          } else {
+            if (acknowledgements === undefined) {
+              try {
+                acknowledgements = await call("chat.acknowledgements");
+              } catch {
+                acknowledgements = null;
+                warning = [warning, "本机已读状态暂不可用"].filter(Boolean).join(" · ");
+              }
+            }
+            if (!acknowledgements) unread = false;
           }
-          if (unreadUnavailable) unread = false;
         }
-        const ack = ui?.acknowledgedAgentsByPaneKey?.[a?.paneKey];
+        const ack = acknowledgements?.get(a?.paneKey);
         const state = stateOf(status, ack, unread);
         const sortAt = t.background ? t.time : a?.activity?.sortAt;
         const row = {
           key: t.id,
           sessionId: t.sessionId,
           name: t.title || a?.conversationName || "",
-          active: !!(w.isActive && s?.activeTabId === t.id),
+          active: !!((pairedSnapshot || w.isActive) && s?.activeTabId === t.id),
           state,
           stateStartedAt: [
             status?.stateStartedAt,
@@ -563,6 +713,8 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
     const result = await action({ op: "select", project, workspace, tab: target.tab }, snapshot, stopped);
     reason = stopped();
     if (reason) return reason;
+    // Rejecting a shortcut would trigger Orca's unrelated workspace history action.
+    if (result.openedInBackground) return result.error;
     if (!result.ok) throw Error(result.error);
     const { tab } = result;
     const id = navigationId(workspace, tab);
@@ -620,7 +772,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       const reason = stopped?.();
       if (reason) throw Error(reason);
       if (!server) return call(method, params);
-      if (["worktree.activate", "session.tabs.activate", "session.tabs.close",
+      if (["session.tabs.activate", "session.tabs.close",
         "agentSession.reveal", "bots.chats.open"].includes(method)) mutated = true;
       signal.throwIfAborted();
       return server.request(method, params, { signal });
@@ -648,21 +800,34 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         if (!botFolder) throw Error("仅可移除后台 Bot 对话");
         const id = botRow?.backgroundSession;
         if (!id) return { ok: true, canceled: true };
-        const frame = (await request("session.tabs.listAll")).snapshots.find(s => s.worktree === workspace);
+        const frame = (await request("chat.inventory")).snapshots.find(s => s.worktree === workspace);
         if (frame?.tabs?.some(t => t.type === "agent-session" && t.sessionId === id))
           return { ok: true, canceled: true };
         background.dismiss(workspace, id);
         return { ok: true, closedSession: id };
+      }
+      // Paired IDs are only meaningful on their own server. Resolve a unique
+      // local Host API ID before any tab selection or session restoration.
+      let workspaceId = workspace, current;
+      const pairedWorkspace = server && !botFolder && op !== "close";
+      if (pairedWorkspace || op === "restore" || (botFolder && op === "select")) {
+        const { worktrees } = await request("worktree.ps", {});
+        current = worktrees.find(w => w.worktreeId === workspace && !w.isArchived);
+      }
+      if (pairedWorkspace) {
+        if (!current?.path) throw Error("远程工作区已变更，请刷新");
+        const { workspaces, truncated } = await orca.host.call("workspace.list");
+        const matches = workspaces.filter(w => w.hostId === server.host && w.path === current.path);
+        if (truncated || matches.length !== 1 || !matches[0].id ||
+            workspaces.some(w => w !== matches[0] && w.id === matches[0].id))
+          throw Error("当前客户端无法唯一识别此远程工作区");
+        workspaceId = matches[0].id;
       }
       if (op === "restore") {
         const record = p.recent?.find(
           (r) => r.workspace === workspace && r.session === session,
         );
         if (!record) throw Error("最近关闭记录已变更，请刷新");
-        const { worktrees } = await request("worktree.ps", {});
-        const current = worktrees.find(
-          (x) => x.worktreeId === workspace && !x.isArchived,
-        );
         if (
           !current ||
           (botChat
@@ -683,7 +848,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
             throw Error("无法恢复原对话，请检查本机会话记录");
           tab = null;
           for (let i = 0; i < 12; i++) {
-            const frame = (await request("session.tabs.listAll")).snapshots.find(
+            const frame = (await request("chat.inventory")).snapshots.find(
               (x) => x.worktree === workspace,
             );
             tab = frame?.tabs.find(
@@ -709,14 +874,14 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       if (op === "select" && botFolder && botRow.backgroundSession) {
         target = { sessionId: botRow.backgroundSession };
       } else if (op === "close" || op === "select") {
-        const frame = (await request("session.tabs.listAll")).snapshots.find(
+        const frame = (await request("chat.inventory")).snapshots.find(
           (x) => x.worktree === workspace,
         );
         target = frame?.tabs.find(
           (x) => x.id === tab && x.type === "agent-session",
         );
         if (!target?.sessionId || (botChat && target.sessionId !== botRow.sessionId) ||
-            (server && expected && target.sessionId !== expected.sessionId))
+            (expected && target.sessionId !== expected.sessionId))
           throw Error("标签页已不存在或已变更");
         if (op === "close") {
           let r;
@@ -734,82 +899,94 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           }
           if (r.refused) throw Error("Orca 未允许关闭，请在原生标签页确认");
           for (let i = 0; i < 12; i++) {
-            const tabs = (await request("session.tabs.listAll")).snapshots.find(
-              (s) => s.worktree === workspace,
-            )?.tabs;
-            if (tabs && !tabs.some((x) => x.id === tab))
+            const inventory = await request("chat.inventory");
+            const tabs = inventory.snapshots.find(s => s.worktree === workspace)?.tabs;
+            const covered = inventory.complete ? coversHost(inventory, target.hostId) : !!tabs;
+            if (covered && !tabs?.some(x => x.id === tab || x.sessionId === target.sessionId))
               return { ok: true, closedSession: target.sessionId };
             await delay(125);
           }
           throw Error("未能确认关闭，请查看原生标签页");
         }
       }
-      const active = async () =>
-        (await request("worktree.ps", {})).worktrees.some(
+      const active = async () => {
+        if (pairedWorkspace) {
+          signal.throwIfAborted();
+          return (await orca.host.call("workspace.readContext"))?.workspaceId === workspaceId;
+        }
+        return (await request("worktree.ps", {})).worktrees.some(
           (x) => x.worktreeId === workspace && x.isActive,
         );
-      // worktree.activate resolves Git worktrees only.
-      if (!botFolder && (server || !(await active()))) {
-        const activation = await request("worktree.activate", {
-          worktree,
-          navigation: server ? "all" : "host",
-        });
-        if (server && (activation?.activated !== true || activation.worktreeId !== workspace))
-          throw Error("工作区切换未完成");
-        if (server && (activation.hostWindow === "unavailable" ||
-            (op === "open" && activation.hostWindow === "none")))
-          throw Error("远程主机没有可用窗口");
-        // Without a host window there is no foreground workspace to observe.
-        const headlessRestore =
-          op === "restore" &&
-          activation?.hostWindow === "none" &&
-          activation.activated === true &&
-          activation.worktreeId === workspace;
-        const remoteTab = server && activation.hostWindow === "none";
-        if (!headlessRestore && !remoteTab) {
-          for (let i = 0; i < 15 && !(await active()); i++) await delay(100);
-          if (!(await active()))
-            throw Error(
-              op === "restore"
-                ? "已恢复对话，但工作区切换未完成"
-                : "工作区切换未完成",
-            );
+      };
+      const activateTab = () => request("session.tabs.activate", {
+        worktree,
+        tabId: tab,
+        navigation: "all",
+      });
+      // Showing the workspace first can mark its previously selected chat as read.
+      if (op === "select" && !botFolder) await activateTab();
+      if (!botFolder && !(await active())) {
+        const reason = stopped?.();
+        if (reason) throw Error(reason);
+        signal?.throwIfAborted();
+        const result = await orca.host.call("workspace.open", { workspaceId });
+        if (!result?.opened) throw Error("当前客户端未打开工作区");
+        for (let i = 0; !(await active()); i++) {
+          if (i === 15)
+            throw Error(op === "restore" ? "已恢复对话，但工作区切换未完成" : "工作区切换未完成");
+          await delay(100);
+        }
+        if (op === "select") {
+          // Mounting may restore the workspace's former tab. Check the layout
+          // without the selection cached before workspace.open.
+          const inventory = await request("chat.inventory", { verifyAfterOpen: true });
+          const frame = inventory.snapshots.find(x => x.worktree === workspace);
+          if (!frame?.tabs?.some(t => t.id === tab && t.sessionId === target.sessionId))
+            throw Error("标签页已不存在或已变更");
+          if (frame.activeTabId !== tab) {
+            if (!(await active())) throw Error("工作区已变更，请刷新");
+            await activateTab();
+          }
         }
       }
       if (op === "select" || op === "restore") {
+        let openedSession;
         if (botFolder) {
-          let botId = !server && background?.owner(workspace);
-          if (!botId) {
-            // A native Bot tab can be selected before discovery has run.
-            const { bots } = await request("bots.list", {});
-            botId = bots.find(b => "folder:" + b.folderWorkspaceId === nativeWorkspace)?.id;
-          }
-          if (!botId) throw Error("Bot 工作区已变更，请刷新");
+          const name = current?.bot?.trim();
+          if (!current?.botHome || !name || (current.hostId && current.hostId !== "local") ||
+              (op === "select" && name !== botRow.bot))
+            throw Error("Bot 工作区已变更，请刷新");
+          const cached = !server && background?.owner(workspace, name);
+          const botId = cached || botOwners((await request("bots.list", {})).bots).get(name);
+          if (!botId) throw Error("无法唯一识别 Bot，请刷新");
           const result = await request("bots.chats.open", {
             bot: botId,
             chatId: op === "restore" ? session : target.sessionId,
-            focus: true,
+            focus: !server,
           });
+          if (server) return {
+            ok: false, openedInBackground: true,
+            error: "已请求打开远程 Bot 对话，请在当前客户端手动选择标签页",
+          };
           if (!result.focused) throw Error("Orca 未切换到 Bot 对话");
-        } else {
-          await request("session.tabs.activate", {
-            worktree,
-            tabId: tab,
-            navigation: "all",
-          });
+          // The public chat ID can resolve to a different native session ID.
+          openedSession = result.sessionId;
+        } else if (op === "restore") {
+          await activateTab();
         }
-        for (let i = 0; i < 15; i++) {
-          await delay(100);
+        // Allow delayed layout writes after activation. The shortcut's
+        // independent cancellation deadline still bounds keyboard navigation.
+        for (let i = 0; i < 25; i++) {
+          if (i || botChat) await delay(100);
           if (botChat && !(await active())) continue;
           // Background Bot rows have a synthetic key until Orca opens the tab.
-          const frame = (await request("session.tabs.listAll")).snapshots.find(
+          const frame = (await request("chat.inventory")).snapshots.find(
             (x) => x.worktree === workspace,
           );
           if (!frame?.activeTabId) continue;
           if (botFolder) {
-            const chatId = op === "restore" ? session : target.sessionId;
             if (!frame.tabs?.some(t =>
-              t.type === "agent-session" && t.sessionId === chatId && t.id === frame.activeTabId
+              t.type === "agent-session" && t.sessionId === openedSession && t.id === frame.activeTabId
             )) continue;
           } else if (frame.activeTabId !== tab) continue;
           // Orca can select Bot Home when the destination workspace mounts.
@@ -847,7 +1024,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           : error.message.slice(0, 120),
       };
     } finally {
-      if (selected || mutated) paired.after(server, selected);
+      if (selected || mutated) paired.after(server, selected, input.workspace);
     }
   }
 }

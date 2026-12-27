@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { register } from "./worker.mjs";
 
-function fixture(count = 30, perGroup = 3) {
+function fixture(count = 30, perGroup = 3, onOpen = () => {}) {
   const frames = Array.from({ length: count }, (_, i) => ({
     worktree: "w" + i, activeTabId: i + "a",
     tabs: Array.from({ length: perGroup }, (_, j) => {
@@ -12,23 +12,33 @@ function fixture(count = 30, perGroup = 3) {
   }));
   const commands = {}, messages = [], activations = [];
   const times = new Map();
+  const unread = new Set();
   const handle = (key, fn) => commands[key] = fn;
   let active = "w0";
-  register({ panels: { handle, post() {} }, commands: { register: handle } }, async (method, p) => {
+  register({
+    panels: { handle, post() {} }, commands: { register: handle },
+    host: { async call(method, { workspaceId }) {
+      assert.equal(method, "workspace.open");
+      active = workspaceId;
+      const frame = frames.find(f => f.worktree === active);
+      unread.delete(frame.activeTabId);
+      onOpen(frame);
+      return { opened: true };
+    } },
+  }, async (method, p) => {
     switch (method) {
       case "repo.list": return { repos: [{ id: "p", displayName: "P" }] };
       case "worktree.ps": return { worktrees: frames.map(f => ({
         worktreeId: f.worktree, repoId: "p", isActive: f.worktree === active, agents: f.tabs.map(t => ({
           paneKey: "structured-agent-session-" + t.sessionId + ":0",
-          activity: { sortAt: times.get(t.sessionId) },
+          activity: { unread: unread.has(t.id), sortAt: times.get(t.sessionId) },
         })),
       })) };
-      case "session.tabs.listAll": return { snapshots: structuredClone(frames) };
-      case "worktree.activate":
-        active = p.worktree.slice(3);
-        return { activated: true };
+      case "chat.inventory": return { snapshots: structuredClone(frames) };
       case "session.tabs.activate":
-        frames.find(f => f.worktree === active).activeTabId = p.tabId;
+        const frame = frames.find(f => f.worktree === p.worktree.slice(3));
+        frame.activeTabId = p.tabId;
+        if (frame.worktree === active) unread.delete(p.tabId);
         activations.push(p.tabId);
         return {};
       default:
@@ -39,7 +49,7 @@ function fixture(count = 30, perGroup = 3) {
   function waiting(id, stateStartedAt = 1) {
     frames.flatMap(f => f.tabs).find(t => t.id === id).chatStatus = { state: "waiting", stateStartedAt };
   }
-  return { commands, frames, messages, times, activations, waiting };
+  return { commands, frames, messages, times, activations, waiting, unread };
 }
 
 test("90 条对话无候选、唯一候选、等待时间不同及回退均不查询消息", async () => {
@@ -100,4 +110,52 @@ test("无当前行时从第一行开始，忽略无效时间，缺失项维持�
   await commands.nextUnread();
   assert.deepEqual(activations, ["0b"]);
   assert.deepEqual(messages, []);
+});
+
+for (const [label, index] of [["当前工作区", 0], ["其他工作区", 1]]) {
+  test(`${label}有两条未读对话时，只将点击的对话标为已读`, async () => {
+    const { commands, frames, unread } = fixture(2, 3);
+    const frame = frames[index];
+    // In the other workspace, the last selected tab has an unread reply.
+    if (index === 0) frame.activeTabId = frame.tabs[2].id;
+    const [first, second] = frame.tabs;
+    for (const tab of [first, second]) {
+      tab.chatStatus = { state: "done" };
+      unread.add(tab.id);
+    }
+    const pending = async () => (await commands.snapshot()).projects[0].items[index].items
+      .filter(t => t.unread).map(t => t.key);
+    assert.deepEqual(await pending(), [first.id, second.id]);
+    const result = await commands.action({
+      op: "select", project: "p", workspace: frame.worktree, tab: second.id,
+    });
+    assert.equal(result.ok, true);
+    assert.deepEqual(await pending(), [first.id]);
+  });
+}
+
+for (const shortcut of [false, true]) {
+  test(`${shortcut ? "快捷键" : "点击"}跨工作区时，挂载恢复旧标签后只补选一次`, async () => {
+    const { commands, frames, activations, waiting } = fixture(2, 2, frame => {
+      frame.activeTabId = "1a";
+    });
+    waiting("1b");
+    await commands.snapshot();
+    if (shortcut) assert.equal(await commands.nextUnread(), "Chat switched");
+    else assert.equal((await commands.action({ op: "select", project: "p", workspace: "w1", tab: "1b" })).ok, true);
+    assert.equal(frames[1].activeTabId, "1b");
+    assert.deepEqual(activations, ["1b", "1b"]);
+  });
+}
+
+test("工作区打开时目标标签换了会话，不再补选", async () => {
+  const { commands, activations } = fixture(2, 2, frame => {
+    frame.activeTabId = "1a";
+    frame.tabs[1].sessionId = "replacement";
+  });
+  await commands.snapshot();
+  const result = await commands.action({ op: "select", project: "p", workspace: "w1", tab: "1b" });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /标签页已不存在或已变更/);
+  assert.deepEqual(activations, ["1b"]);
 });

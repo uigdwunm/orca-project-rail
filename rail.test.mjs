@@ -1,9 +1,86 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { stateOf, makeReader, register, railPluginKey } from "./worker.mjs";
+import { runtime, stateOf, makeReader, register, railPluginKey } from "./worker.mjs";
 import { homedir } from "node:os";
 import { responseMonitor } from "./response.mjs";
 import { usageTracker } from "./usage.mjs";
+
+test("项目列表通过公开 CLI 明确选择本机或配对主机，保留排序、隐藏和主机字段", async () => {
+  const repos = [
+    { id: "a", displayName: "A", addedAt: 2, hiddenFromSidebar: true, connectionId: "ssh" },
+    { id: "b", displayName: "B", addedAt: 1, executionHostId: "runtime:other" },
+  ];
+  for (const environment of [null, "paired host"]) {
+    const call = runtime(environment, async (_, args) => {
+      assert.deepEqual(args, ["repo", "list", "--environment", environment ?? "local", "--json"]);
+      return { stdout: JSON.stringify({ result: { repos } }) };
+    });
+    assert.deepEqual(await call("repo.list", {}), { repos });
+  }
+});
+
+test("项目查询失败或返回无效数据时不以空目录覆盖现有项目", async () => {
+  const failure = Error("private stderr");
+  const call = runtime(null, async () => { throw failure; });
+  await assert.rejects(call("repo.list"), { message: "Orca CLI 读取项目列表失败", cause: failure });
+  for (const stdout of ["invalid", "{}", '{"result":{"repos":[null]}}']) {
+    await assert.rejects(runtime(null, async () => ({ stdout }))("repo.list"), /Orca CLI/);
+  }
+});
+
+test("工作区 CLI 保留主机范围、截断标志和窗格状态，导航时重新查询", async () => {
+  const result = {
+    worktrees: [{
+      worktreeId: "w", repoId: "r", isActive: false, isArchived: false,
+      agents: [{ paneKey: "pane", activity: { unread: true, sortAt: 42 } }],
+    }],
+    hostScope: { omittedHostIds: ["runtime:other"] }, truncated: true,
+  };
+  for (const environment of [null, "server"]) {
+    const { signal } = new AbortController();
+    const call = runtime(environment, async (_, args, options) => {
+      assert.deepEqual(args, ["worktree", "ps", "--environment", environment ?? "local", "--json"]);
+      assert.equal(options.signal, signal);
+      return { stdout: JSON.stringify({ result }) };
+    });
+    for (const active of [false, true]) {
+      result.worktrees[0].isActive = active;
+      assert.deepEqual(await call("worktree.ps", {}, { signal }), result);
+    }
+  }
+});
+
+test("工作区快照无效或查询取消时不返回空快照", async () => {
+  for (const result of [null, { worktrees: [null] }, { worktrees: [], hostScope: { omittedHostIds: 1 } }]) {
+    const call = runtime(null, async () => ({ stdout: JSON.stringify({ result }) }));
+    await assert.rejects(call("worktree.ps"), /工作区快照格式无效/);
+  }
+  const signal = AbortSignal.abort(Error("导航取消"));
+  const call = runtime("server", async () => { throw Error("private stderr"); });
+  await assert.rejects(call("worktree.ps", {}, { signal }), /导航取消/);
+});
+
+test("公开 CLI 按目标主机查询插件，保留面板和统计命令", async () => {
+  const plugins = [{ ...devRail, commands: [{ id: "readRailMetrics" }] }];
+  for (const environment of [null, "a/1"]) {
+    const call = runtime(environment, async (_, args) => {
+      assert.deepEqual(args, ["plugin", "list", "--environment", environment ?? "local", "--json"]);
+      return { stdout: JSON.stringify({ result: { plugins } }) };
+    });
+    const list = await call("plugins.list");
+    assert.equal(railPluginKey(list, "/repo/.orca/dev"), devRail.pluginKey);
+    assert.deepEqual(list, plugins);
+  }
+});
+
+test("插件列表允许空数组，拒绝缺失或损坏的 CLI 数据", async () => {
+  const read = plugins => runtime(null, async () => ({
+    stdout: JSON.stringify({ result: { plugins } }),
+  }))("plugins.list");
+  assert.deepEqual(await read([]), []);
+  for (const value of [undefined, {}, [null], [{ ...devRail, commands: [null] }]])
+    await assert.rejects(read(value), /插件列表格式无效/);
+});
 
 function nativeAgent(sessionId, sortAt) {
   return { paneKey: "structured-agent-session-" + sessionId + ":0", activity: { sortAt } };
@@ -34,12 +111,12 @@ function fixture() {
             { repoId: "p", worktreeId: "w", agents: tabs.map(t => nativeAgent(t.sessionId, times[t.sessionId])), isActive: true },
           ],
         };
-      case "session.tabs.listAll":
+      case "chat.inventory":
         return {
           snapshots: [{ worktree: "w", activeTabId: tabs[0]?.id, tabs }],
         };
-      case "ui.get":
-        return { ui: {} };
+      case "chat.acknowledgements":
+        return new Map();
       case "session.tabs.close":
         writes.push(p);
         tabs.splice(
@@ -507,7 +584,7 @@ test("运行状态、未读和活动顺序更新只需两份原生快照", async
   calls.length = 0;
   times.older = 100;
   assert.equal((await read()).projects[1].items[0].items[0].key, tabs[0].id);
-  assert.deepEqual(calls.sort(), ["session.tabs.listAll", "worktree.ps"]);
+  assert.deepEqual(calls.sort(), ["chat.inventory", "worktree.ps"]);
 });
 
 // These tests inspect one completed sample. The live Worker refreshes in the background.
@@ -803,7 +880,7 @@ test("Bot 跨工作区平铺排序，只汇总打开的对话并保留子智能�
             { repoId: "p", worktreeId: "regular", agents: [] },
           ],
         };
-      if (method === "session.tabs.listAll")
+      if (method === "chat.inventory")
         return {
           snapshots: [
             { worktree: "folder:a", tabs: tabs.slice(0, 1) },
@@ -868,24 +945,42 @@ test("恢复侧栏按运行实例区分开发版和 GitHub 安装版", () => {
   assert.throws(() => railPluginKey([{ ...installed, status: "idle" }], dir));
 });
 
+test("恢复项目导航只允许本机 rail 面板，并核对 CLI 返回的插件实例", async () => {
+  const params = { pluginKey: "uigdwunm.project-rail", panelId: "rail" };
+  const result = { kind: "panel", ...params };
+  const runs = [];
+  const execute = async (_, args) => {
+    runs.push(args);
+    return { stdout: JSON.stringify({ result }) };
+  };
+  const call = runtime(null, execute);
+  assert.deepEqual(await call("plugins.open", params), result);
+  await assert.rejects(runtime("server", execute)("plugins.open", params), /仅可恢复本机/);
+  await assert.rejects(call("plugins.open", { ...params, panelId: "other" }), /仅可恢复本机/);
+  assert.deepEqual(runs, [["plugin", "open", params.pluginKey, "--panel", "rail", "--environment", "local", "--json"]]);
+  result.pluginKey = "local.project-rail";
+  await assert.rejects(call("plugins.open", params), /未确认项目导航面板/);
+});
+
 test("Bot 标签按所属工作区切换并直接关闭目标", async () => {
   const { call, tabs, writes } = fixture();
   const handlers = {};
   let activeTabId = tabs[0].id;
   let isActive = false;
-  const restored = [];
+  const restored = [], logs = [];
   let verified = false;
   register(
-    { panels: { handle: (k, v) => (handlers[k] = v) } },
+    { log: message => logs.push(message), panels: { handle: (k, v) => (handlers[k] = v) } },
     async (method, params) => {
       if (method === "plugins.list") return [devRail];
       if (method === "plugins.open") {
         assert.ok(verified);
+        if (restored.length) throw Error("private stderr");
         restored.push(params);
         return { kind: "panel", ...params };
       }
       if (method === "bots.list")
-        return { bots: [{ id: "owner", folderWorkspaceId: "a" }] };
+        return { bots: [{ id: "owner", name: "A" }] };
       if (method === "bots.chats.open") {
         assert.deepEqual(params, {
           bot: "owner",
@@ -894,16 +989,17 @@ test("Bot 标签按所属工作区切换并直接关闭目标", async () => {
         });
         isActive = true;
         activeTabId = tabs[1].id;
-        return { focused: true };
+        return { focused: true, sessionId: params.chatId };
       }
       const data = await call(method, params);
       if (method === "worktree.ps")
         Object.assign(data.worktrees[0], {
           bot: "A",
+          botHome: true,
           worktreeId: "folder:a",
           isActive,
         });
-      if (method === "session.tabs.listAll") {
+      if (method === "chat.inventory") {
         Object.assign(data.snapshots[0], { worktree: "folder:a", activeTabId });
         verified = isActive && activeTabId === tabs[1]?.id;
       }
@@ -915,6 +1011,8 @@ test("Bot 标签按所属工作区切换并直接关闭目标", async () => {
   assert.equal((await handlers.action({ ...target, op: "select" })).ok, true);
   assert.equal(activeTabId, target.tab);
   assert.deepEqual(restored, [{ pluginKey: "local.project-rail", panelId: "rail" }]);
+  assert.equal((await handlers.action({ ...target, op: "select" })).ok, true);
+  assert.deepEqual(logs, ["已切换 Bot 对话，但未能恢复项目导航（plugins.open）"]);
   assert.equal(
     (
       await handlers.action({
@@ -1041,6 +1139,12 @@ test("项目最近关闭按检测时间倒序，重启可恢复指定对话，�
     const handlers = {};
     handlers.dispose = register(
       {
+        host: { async call(method, params) {
+          assert.equal(method, "workspace.open");
+          assert.deepEqual(params, { workspaceId: "w" });
+          active = true;
+          return { opened: true };
+        } },
         panels: { handle: (key, fn) => (handlers[key] = fn) },
         storage: {
           get: async (key) => saved[key],
@@ -1067,11 +1171,6 @@ test("项目最近关闭按检测时间倒序，重启可恢复指定对话，�
               { repoId: "p", worktreeId: "w", agents: [], isActive: active },
             ],
           };
-        if (method === "worktree.activate") {
-          assert.equal(params.worktree, "id:w");
-          active = true;
-          return { activated: true, hostWindow: "existing" };
-        }
         if (method === "session.tabs.activate") {
           assert.equal(active, true);
           assert.equal(params.tabId, original[0].id);
@@ -1205,13 +1304,14 @@ test("Bots 合并不同机器人的关闭记录，关闭最后一条后仍能恢
             worktreeId: f.worktree,
             repoId: "p",
             bot: i ? "周报" : "日报",
+            botHome: !i,
             agents: [],
             isActive: f.worktree === active,
           })),
         };
-      if (method === "session.tabs.listAll") return { snapshots: frames };
+      if (method === "chat.inventory") return { snapshots: frames };
       if (method === "bots.list")
-        return { bots: [{ id: "owner", folderWorkspaceId: "a" }] };
+        return { bots: [{ id: "owner", name: "日报" }] };
       if (method === "bots.chats.open") {
         opened.push(params);
         if (denied) return { focused: false };
@@ -1322,7 +1422,7 @@ function navigationFixture(count, loadTasks, loadUsage, storage) {
     commands: { register: handle },
     storage: storage ?? (loadUsage && { get() {}, set() {} }),
   }, async (method, params) => {
-    if (method === "session.tabs.listAll")
+    if (method === "chat.inventory")
       return { snapshots: [{ worktree: "w", activeTabId: active, tabs }] };
     if (method === "session.tabs.activate") {
       if (fail) throw Error("模拟切换失败");
@@ -1389,7 +1489,7 @@ test("目标标签复核时取消，不再发出激活请求", async () => {
     panels: { handle() {} },
     commands: { register: (name, fn) => commands[name] = fn },
   }, async (method, args) => {
-    if (method === "session.tabs.listAll" && ++checks === 2) controller.abort();
+    if (method === "chat.inventory" && ++checks === 2) controller.abort();
     if (method.endsWith(".activate")) writes.push(method);
     return call(method, args);
   });
@@ -1489,7 +1589,38 @@ test("后台未读可以快捷跳转，已读后只保留后台状态", async ()
   assert.equal(await handlers.nextUnread(), "No eligible chat");
 });
 
-test("后台监控优先采用原生未读标记，缺失时按主对话完成时间判断", async () => {
+test("后台监控原生未读为 false 时，快捷键仍可跳到未确认的本机主回复", async () => {
+  const { call, tabs } = fixture();
+  delete tabs[1].chatStatus;
+  let active = tabs[0].id;
+  const handlers = {}, activations = [];
+  const agent = {
+    paneKey: "structured-agent-session-newer:0", state: "working", workingMode: "monitoring",
+    mainAgent: { state: "done", stateStartedAt: 60 },
+    activity: { unread: false },
+  };
+  const marks = new Map([[agent.paneKey, 50]]);
+  register({ commands: { register: (key, fn) => handlers[key] = fn },
+    panels: { handle() {}, post() {} } }, async (method, params) => {
+    if (method === "chat.acknowledgements") return marks;
+    if (method === "session.tabs.activate") {
+      active = params.tabId;
+      activations.push(active);
+      return {};
+    }
+    const result = await call(method, params);
+    if (method === "worktree.ps") result.worktrees[0].agents = [agent];
+    if (method === "chat.inventory") result.snapshots[0].activeTabId = active;
+    return result;
+  });
+  await handlers.nextUnread();
+  assert.deepEqual(activations, ["agent-session:newer"]);
+  active = tabs[0].id;
+  marks.set(agent.paneKey, 60);
+  assert.equal(await handlers.nextUnread(), "No eligible chat");
+});
+
+test("后台监控保留原生未读，本机工作中标记为已读时核对主回复完成时间", async () => {
   const { tabs, call } = fixture();
   tabs[1].chatStatus = {
     state: "working", workingMode: "monitoring", updatedAt: 100,
@@ -1499,7 +1630,7 @@ test("后台监控优先采用原生未读标记，缺失时按主对话完成�
   const read = makeReader(async (method, params) => {
     const result = await call(method, params);
     if (method === "worktree.ps") result.worktrees[0].agents = [agent];
-    if (method === "ui.get") result.ui.acknowledgedAgentsByPaneKey = { [agent.paneKey]: 50 };
+    if (method === "chat.acknowledgements") result.set(agent.paneKey, 50);
     return result;
   });
   const row = async () => (await read()).projects[1].items[0].items.find(t => t.key === tabs[1].id);
@@ -1507,6 +1638,9 @@ test("后台监控优先采用原生未读标记，缺失时按主对话完成�
   agent.activity.unread = false;
   assert.equal((await row()).unread, false);
   assert.equal((await row()).state, "monitoring");
+  tabs[1].chatStatus.mainAgent.stateStartedAt = 60;
+  assert.equal((await row()).unread, true);
+  tabs[1].chatStatus.mainAgent.stateStartedAt = 50;
   delete agent.activity.unread;
   assert.equal((await row()).unread, false);
   tabs[1].chatStatus.mainAgent.stateStartedAt = 60;
@@ -1748,7 +1882,7 @@ test("同名同路径项目按仓库 ID 分组，显示 SSH 和配对主机名�
       worktrees: repos.map(r => ({ repoId: r.id, worktreeId: "w" + r.id, agents: [] })),
       hostScope: { omittedHostIds: ["runtime:offline"] },
     };
-    if (method === "session.tabs.listAll") return {
+    if (method === "chat.inventory") return {
       snapshots: repos.map(r => ({
         worktree: "w" + r.id,
         tabs: [{ type: "agent-session", id: r.id, sessionId: "s" + r.id }],
@@ -1796,7 +1930,7 @@ test("未列入项目的文件夹不反复触发查询，新 ID、结构变化�
       return { repos };
     }
     if (method === "worktree.ps") return { worktrees };
-    if (method === "session.tabs.listAll") return { snapshots: [] };
+    if (method === "chat.inventory") return { snapshots: [] };
     throw Error(method);
   }, { now: () => time });
   await read();
@@ -2016,4 +2150,34 @@ test("概览只有本机时隐藏选择器，切换后记住手动选择并丢�
   await refreshOverview();
   assert.equal(requests.at(-1), "runtime:b");
   assert.deepEqual(saved, ["runtime:a", "runtime:b"]);
+});
+
+test("已读时间每轮按需补查一次，失败不误报未读，恢复后不沿用旧值", async () => {
+  const { call } = fixture();
+  let reads = 0, offline = true, remote = false;
+  const read = makeReader(async (method, params) => {
+    if (method === "chat.acknowledgements") {
+      reads++;
+      if (offline) throw Error("private detail");
+      return new Map([["structured-agent-session-older:0", 50]]);
+    }
+    const result = await call(method, params);
+    if (remote && method === "worktree.ps") result.worktrees[0].hostId = "ssh:other";
+    return result;
+  }, { getHosts: null });
+  const flags = result => result.projects[1].items[0].items.map(t => t.unread);
+  const missing = await read();
+  assert.equal(reads, 1);
+  assert.equal(missing.warning, "本机已读状态暂不可用");
+  assert.deepEqual(flags(missing), [false, false]);
+  offline = false;
+  const restored = await read();
+  assert.equal(restored.warning, "");
+  assert.deepEqual(flags(restored), [true, false]);
+  assert.equal(reads, 2);
+  remote = true;
+  const other = await read();
+  assert.equal(other.warning, "远程已读状态暂不可用");
+  assert.deepEqual(flags(other), [false, false]);
+  assert.equal(reads, 2);
 });
