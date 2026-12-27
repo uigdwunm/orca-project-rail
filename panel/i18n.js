@@ -2,6 +2,13 @@
 function railStrings(locale) {
   const zh = /^zh(?:-|$)/i.test(locale);
   const strings = {
+    logs: ["Logs", "日志"],
+    logsTitle: ["Project Rail diagnostics", "Project Rail 诊断日志"],
+    dismissLogs: ["Close", "关闭"],
+    copyLogs: ["Copy logs", "复制日志"],
+    copiedLogs: ["Copied", "已复制"],
+    manualCopy: ["Text selected. Press Ctrl+C or ⌘C to copy.", "已选中日志，请按 Ctrl+C 或 ⌘C 复制。"],
+    logsError: ["Could not read logs. Reopen to retry.", "读取失败，请重新打开日志。"],
     overview: ["Overview", "主机概览"],
     host: ["Overview host", "概览主机"],
     local: ["This computer", "本机"],

@@ -552,3 +552,22 @@ test("统计提示区分插件列表不可读、未运行、命令失败和协�
   result = { version: 1, overview: { usage: { today: 123 } } };
   assert.equal(await detail(), undefined);
 });
+
+test("诊断串联配对工作区、当前窗口、聊天和统计，不记录原始参数或异常", async t => {
+  const { start, handlers, client, b } = fixture(t);
+  const dest = target((await start()).projects[2]);
+  client.workspaces = [];
+  b.onOpen = () => { client.view = { hostId: "runtime:b", workspaceKey: "w" }; };
+  assert.equal((await handlers.action({ ...dest, op: "select" })).ok, true);
+  b.stats = () => { throw Object.assign(Error("private-user secret-url"), { code: "sensitive-value" }); };
+  await handlers.overview({ host: "runtime:b" });
+  const log = await handlers.diagnostics();
+  assert.match(log, /Project Rail 0\.2\.5/);
+  assert.match(log, /select.*remote[\s\S]*unmapped[\s\S]*worktree.activate.*ok[\s\S]*window.*match[\s\S]*session.tabs.activate.*ok[\s\S]*select.*ok.*ms/);
+  assert.match(log, /plugins.invokeCommand.*failed/);
+  assert.doesNotMatch(log, /private-user|secret-url|sensitive-value|runtime:b|rail-paired|same|shared|demo/);
+  for (let i = 0; i < 130; i++) await handlers.overview({ host: "runtime:b" });
+  const later = await handlers.diagnostics();
+  assert.ok(later.split("\n").length <= 121);
+  assert.doesNotMatch(later, /worktree.activate/);
+});

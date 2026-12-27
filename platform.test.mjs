@@ -72,3 +72,28 @@ test("Windows 诊断只显示运行目录类别、相对资源位置和模块名
     assert.doesNotMatch(error.message, /secret|alice|private-host|token|Require stack/);
   }
 });
+
+test("Windows Bun 在首次远程请求前启用 CLI 内联配对存储，重复初始化不重设", async () => {
+  const { prepareRemoteStore } = await import("./platform.mjs");
+  const client = "D:\\orca\\resources\\app.asar.unpacked\\out\\cli\\runtime\\client.js";
+  let calls = 0;
+  const store = {
+    environmentStoreRunsInline: () => calls > 0,
+    useInlineEnvironmentStoreForCli() { calls++; },
+  };
+  const load = file => {
+    assert.equal(file, "D:\\orca\\resources\\app.asar.unpacked\\out\\shared\\remote-runtime\\host-store\\runtime-environment-store-execution.js");
+    return store;
+  };
+  assert.equal(prepareRemoteStore(load, client, "win32", true), "inline");
+  assert.equal(prepareRemoteStore(load, client, "win32", true), "inline");
+  assert.equal(calls, 1);
+  const missing = () => { throw Error("not installed"); };
+  assert.equal(prepareRemoteStore(missing, client, "win32", true), "unavailable");
+  assert.equal(prepareRemoteStore(missing, client, "win32", false), "default");
+  assert.equal(prepareRemoteStore(missing, client, "darwin", true), "default");
+  assert.equal(prepareRemoteStore(() => ({
+    environmentStoreRunsInline: () => false,
+    useInlineEnvironmentStoreForCli() { throw Error("sealed"); },
+  }), client, "win32", true), "locked");
+});

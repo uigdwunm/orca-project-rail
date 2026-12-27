@@ -766,9 +766,34 @@
     padding: 9px 0;
     font-variant-numeric: tabular-nums;
   }
+  #logs-open {
+    position: absolute;
+    top: 8px;
+    right: 30px;
+    color: var(--ink);
+    font-size: 12px;
+    padding: 3px 5px;
+  }
+  .rail-top:has(#overview[hidden]) #logs-open { top: 4px; right: 9px; }
+  #overview:has(#overview-host[hidden]) .pair { padding-right: 57px; }
+  #logs textarea {
+    width: 100%;
+    height: min(42vh, 360px);
+    resize: vertical;
+    margin: 10px 0;
+    padding: 8px;
+    background: var(--paper);
+    border: 1px solid var(--line);
+    color: inherit;
+    font: 12px/1.45 monospace;
+    user-select: text;
+  }
+  #logs footer { display: flex; justify-content: flex-end; gap: 10px; }
+  #logs button { padding: 4px 9px; }
+  #logs-copy { color: var(--blue); }
   #overview-host {
     display: block;
-    width: calc(100% - 20px);
+    width: calc(100% - 60px);
     height: 24px;
     margin: -2px 0 6px;
     border: 1px solid var(--line);
@@ -862,6 +887,7 @@
 </style>
 <aside>
   <div class="rail-top">
+    <button id="logs-open" data-text="logs" aria-haspopup="dialog" aria-controls="logs"></button>
     <button id="overview-toggle" aria-controls="overview" aria-expanded="true" class="open">
       <span data-text="overview"></span>
       <svg class="arrow" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" /></svg>
@@ -891,6 +917,15 @@
   <div id="lower" class="edge"></div>
 </aside>
 <div id="usage-tip" role="tooltip" hidden></div>
+<dialog id="logs" aria-labelledby="logs-title">
+  <strong id="logs-title" data-text="logsTitle"></strong>
+  <textarea id="logs-text" readonly spellcheck="false" aria-labelledby="logs-title"></textarea>
+  <div id="logs-status" role="status"></div>
+  <footer>
+    <button id="logs-dismiss" data-text="dismissLogs"></button>
+    <button id="logs-copy" data-text="copyLogs"></button>
+  </footer>
+</dialog>
 <dialog id="recent" aria-labelledby="recent-title" aria-describedby="recent-project">
   <header>
     <div><strong id="recent-title" data-text="recent"></strong><div class="cut" id="recent-project"></div></div>
@@ -973,6 +1008,32 @@
     if (error.textContent !== msg) error.textContent = msg;
   }
   const request = (name, input = {}) => orca.plugin.request(name, input);
+  const logs = $("#logs"), logText = $("#logs-text"), logStatus = $("#logs-status");
+  $("#logs-open").onclick = async () => {
+    logText.value = "";
+    logStatus.textContent = tr("loading");
+    $("#logs-copy").disabled = true;
+    logs.showModal();
+    try {
+      logText.value = await request("diagnostics");
+      logText.scrollTop = logText.scrollHeight;
+      logStatus.textContent = "";
+      $("#logs-copy").disabled = false;
+    } catch {
+      logStatus.textContent = tr("logsError");
+    }
+  };
+  $("#logs-dismiss").onclick = () => logs.close();
+  $("#logs-copy").onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(logText.value);
+      logStatus.textContent = tr("copiedLogs");
+    } catch {
+      logText.focus();
+      logText.select();
+      logStatus.textContent = tr("manualCopy");
+    }
+  };
   const temporarilyOpen = new Set();
   function attach(list, parent, missing) {
     for (const x of list) {

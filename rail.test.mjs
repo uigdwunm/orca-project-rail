@@ -2203,3 +2203,33 @@ test("切换诊断经过后台刷新仍保留，下次操作开始时清除", as
   await action("select", {}, {}, {});
   assert.equal(diagnostic.textContent, "");
 });
+
+test("日志按需读取，剪贴板受限时选中全部文本，重新打开获取新快照", async () => {
+  const part = script.slice(script.indexOf("  const logs ="), script.indexOf("  const temporarilyOpen"));
+  const nodes = new Map(), $ = key => {
+    if (!nodes.has(key)) nodes.set(key, {});
+    return nodes.get(key);
+  };
+  let reads = 0, copied, selected = false;
+  $("#logs").showModal = () => {};
+  $("#logs-text").focus = () => {};
+  $("#logs-text").select = () => { selected = true; };
+  runInNewContext(part, { $, tr: key => key, request: async name => {
+    assert.equal(name, "diagnostics");
+    return "log " + ++reads;
+  }, navigator: { clipboard: { writeText: async value => {
+    if (reads > 1) throw Error("blocked");
+    copied = value;
+  } } } });
+  assert.equal(reads, 0);
+  await $("#logs-open").onclick();
+  assert.equal(copied, undefined);
+  await $("#logs-copy").onclick();
+  assert.equal(copied, "log 1");
+  assert.equal($("#logs-status").textContent, "copiedLogs");
+  await $("#logs-open").onclick();
+  await $("#logs-copy").onclick();
+  assert.equal($("#logs-text").value, "log 2");
+  assert.equal(selected, true);
+  assert.equal($("#logs-status").textContent, "manualCopy");
+});

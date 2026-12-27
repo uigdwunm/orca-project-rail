@@ -47,3 +47,27 @@ export class ModuleDiagnostic extends Error {
       root + "/resources/" + (location?.[1] ?? "…"), existsSync(client) ? "file OK" : "file missing"].join(" · "), { cause });
   }
 }
+
+// The Windows Bun worker cannot reliably start Orca's separate environment
+// store worker. Select the same in-process mode as cli-main before first use.
+export function prepareRemoteStore(load, client, platform = process.platform, bun = !!process.versions.bun) {
+  if (platform !== "win32" || !bun) return "default";
+  const file = win32.resolve(win32.dirname(client),
+    "../../shared/remote-runtime/host-store/runtime-environment-store-execution.js");
+  let store;
+  try {
+    store = load(file);
+    if (store.environmentStoreRunsInline()) return "inline";
+    if (typeof store.useInlineEnvironmentStoreForCli !== "function") return "unavailable";
+  } catch {
+    // Older Orca builds may only support the default worker.
+    return "unavailable";
+  }
+  try {
+    store.useInlineEnvironmentStoreForCli();
+    return store.environmentStoreRunsInline() ? "inline" : "unavailable";
+  } catch {
+    // Another consumer may already have sealed the store. Never reset it.
+    return "locked";
+  }
+}

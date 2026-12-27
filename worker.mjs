@@ -13,10 +13,51 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { recentHistory } from "./recent.mjs";
 import { overviewReader } from "./overview.mjs";
-import { ModuleDiagnostic, paths } from "./platform.mjs";
+import { ModuleDiagnostic, paths, prepareRemoteStore } from "./platform.mjs";
 import { loadUsage, sharedUsage, usageTracker, sql } from "./usage.mjs";
 
 const runCli = promisify(execFile);
+const loadModule = createRequire(import.meta.url);
+let storeMode;
+
+// Keep only fixed step labels and outcomes. Never stringify parameters, RPC
+// results or exceptions, even on failure. The buffer lives with the worker.
+function diagnosticLog() {
+  const lines = [];
+  let sequence = 0;
+  function record(step) {
+    lines.push(new Date().toISOString() + " " + step);
+    if (lines.length > 120) lines.shift();
+  }
+  function trace() {
+    const id = ++sequence;
+    return step => record("#" + id + " " + step);
+  }
+  async function measure(log, step, run) {
+    const start = Date.now();
+    try {
+      const value = await run();
+      log(step + " ok " + (Date.now() - start) + "ms");
+      return value;
+    } catch (error) {
+      const reason = error instanceof ModuleDiagnostic
+        ? (error.message.includes(" · runtime-environment-store-worker-entry.js · ")
+          ? " missing-store-worker" : " module-missing")
+        : error?.name === "AbortError" ? " aborted" : error?.name === "TimeoutError" ? " timeout"
+        : ["invalid_argument", "not_found", "permission_denied", "unavailable", "timeout",
+          "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT"].includes(error?.code) ? " " + error.code : "";
+      log(step + " failed" + reason + " " + (Date.now() - start) + "ms");
+      throw error;
+    }
+  }
+  function read() {
+    const engine = process.versions.bun ? "Bun " + process.versions.bun : "Node " + process.versions.node;
+    const version = loadModule("./orca-plugin.json").version;
+    return ["Project Rail " + version + " " + process.platform + "/" + engine +
+      " store=" + (storeMode ?? "unused"), ...lines].join("\n");
+  }
+  return { trace, measure, read };
+}
 
 function projectList({ repos } = {}) {
   if (!Array.isArray(repos) || repos.some(r =>
@@ -152,7 +193,8 @@ export function runtime(environment = null, execute = runCli) {
     let result;
     try {
       if (!client) {
-        const { RuntimeClient } = createRequire(import.meta.url)(paths.client);
+        if (environment !== null) storeMode ??= prepareRemoteStore(loadModule, paths.client);
+        const { RuntimeClient } = loadModule(paths.client);
         client = new RuntimeClient(paths.profile, timeout, null, environment);
       }
       result = (await client.call(method, params, options)).result;
@@ -646,7 +688,16 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       .catch(error => orca.log?.("Host refresh notification failed " + error.name));
   };
   const paired = pairedServers(connect, makeReader, changed);
-  const metrics = remoteMetrics(connect, changed);
+  const operations = ["open", "select", "close", "dismiss", "restore"];
+  const diagnostics = diagnosticLog();
+  orca.panels.handle("diagnostics", diagnostics.read);
+  const metrics = remoteMetrics(id => {
+    const remote = connect(id);
+    const log = diagnostics.trace();
+    return (method, params) => diagnostics.measure(log,
+      method === "plugins.invokeCommand" ? method + (params.args.section === "chats" ? " chats" : " overview") : method,
+      () => remote(method, params));
+  }, changed);
   let hostList, checked, loading;
   function hosts() {
     if (!getHosts) return [];
@@ -794,6 +845,15 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
   return () => Promise.all([paired.dispose(), layout.dispose(), recent?.dispose(), background?.dispose()]);
 
   async function action(input, snapshot = last, stopped) {
+    const log = diagnostics.trace();
+    const start = Date.now();
+    const operation = operations.includes(input?.op) ? input.op : "invalid";
+    const result = await performAction(input, snapshot, stopped, log);
+    log(operation + (result.ok ? " ok " : " failed ") + (Date.now() - start) + "ms");
+    return result;
+  }
+
+  async function performAction(input, snapshot, stopped, log) {
     let server, selected = false, mutated = false, signal;
     function request(method, params) {
       const reason = stopped?.();
@@ -802,12 +862,12 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       if (["worktree.activate", "session.tabs.activate", "session.tabs.close",
         "agentSession.reveal", "bots.chats.open"].includes(method)) mutated = true;
       signal.throwIfAborted();
-      return server.request(method, params, { signal });
+      return diagnostics.measure(log, method, () => server.request(method, params, { signal }));
     }
     try {
       const { op, project, workspace, session } = input;
       let tab = input.tab;
-      if (!["open", "select", "close", "dismiss", "restore"].includes(op))
+      if (!operations.includes(op))
         throw Error("未知操作");
       if (!snapshot) snapshot = last = await read();
       const botChat = project === snapshot.bots.key;
@@ -817,6 +877,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       if (!p) throw Error("项目已变更，请刷新");
       if (typeof workspace !== "string") throw Error("工作区已变更，请刷新");
       server = paired.route(workspace);
+      log(op + (server ? " remote" : " local") + (stopped ? " shortcut" : " panel"));
       if (server) signal = AbortSignal.timeout(stopped ? 1700 : 8000);
       const nativeWorkspace = server ? server.raw(workspace) : workspace;
       const botFolder = botChat && nativeWorkspace.startsWith("folder:");
@@ -845,9 +906,12 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         if (!current?.path || (!botChat && (current.bot || current.repoId !== project)) ||
             (botChat && op === "select" && (!botRow || current.bot?.trim() !== botRow.bot)))
           throw Error("远程工作区已变更，请刷新");
-        const { workspaces, truncated } = await orca.host.call("workspace.list");
+        const { workspaces, truncated } = await diagnostics.measure(log, "workspace.list",
+          () => orca.host.call("workspace.list"));
         const matches = workspaces.filter(w => w.hostId === server.host && w.path === current.path);
         workspaceId = matches[0]?.id ?? null;
+        log(truncated ? "workspace.list truncated" : matches.length > 1 ? "workspace.list ambiguous"
+          : workspaceId ? "workspace.list mapped" : "workspace.list unmapped");
         if (truncated || matches.length > 1 || (matches.length === 1 &&
             (!workspaceId || workspaces.some(w => w !== matches[0] && w.id === workspaceId))))
           throw Error("当前客户端无法唯一识别此远程工作区");
@@ -944,10 +1008,15 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           if (workspaceId === null) {
             const reason = stopped?.();
             if (reason) throw Error(reason);
-            const view = await call("client.workspace", null, { signal });
-            return view?.hostId === server.host && view.workspaceKey === nativeWorkspace;
+            const view = await diagnostics.measure(log, "window.list", () => call("client.workspace", null, { signal }));
+            const status = !view ? "unknown" : view.hostId !== server.host ? "other-host"
+              : view.workspaceKey !== nativeWorkspace ? "other-workspace" : "match";
+            log("window " + status);
+            return status === "match";
           }
-          return (await orca.host.call("workspace.readContext"))?.workspaceId === workspaceId;
+          const match = (await orca.host.call("workspace.readContext"))?.workspaceId === workspaceId;
+          log(match ? "context match" : "context mismatch");
+          return match;
         }
         return (await request("worktree.ps", {})).worktrees.some(
           (x) => x.worktreeId === workspace && x.isActive,
@@ -968,10 +1037,13 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         if (unmapped) {
           // The client subscribes to tab changes once it enters the workspace.
           const result = await request("worktree.activate", { worktree, navigation: "all" });
+          log(result.activated !== true ? "workspace not-activated"
+            : result.worktreeId === workspace ? "workspace confirmed" : "workspace mismatch");
           if (result.activated !== true || result.worktreeId !== workspace)
             throw Error("工作区切换未完成");
         } else {
-          const result = await orca.host.call("workspace.open", { workspaceId });
+          const result = await diagnostics.measure(log, "workspace.open",
+            () => orca.host.call("workspace.open", { workspaceId }));
           if (!result?.opened) throw Error("当前客户端未打开工作区");
         }
         for (let i = 0; !(await active()); i++) {
@@ -1027,6 +1099,8 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           const frame = (await request("chat.inventory")).snapshots.find(
             (x) => x.worktree === workspace,
           );
+          if (server && !botFolder) log(!frame?.activeTabId ? "tab unknown"
+            : frame.activeTabId === tab ? "tab match" : "tab mismatch");
           if (!frame?.activeTabId) continue;
           if (botFolder) {
             if (!frame.tabs?.some(t =>
