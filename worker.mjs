@@ -1,5 +1,6 @@
 import { chatInventory, coversHost, readAcknowledgements } from "./chat-tabs.mjs";
 import { metricsCommand, remoteMetrics } from "./metrics.mjs";
+import { enablePairedChat } from "./paired-chat.mjs";
 import { pairedServers } from "./paired.mjs";
 import { createLayout } from "./layout.mjs";
 import { backgroundChats, botOwners } from "./bot-chats.mjs";
@@ -19,6 +20,26 @@ import { loadUsage, sharedUsage, usageTracker, sql } from "./usage.mjs";
 const runCli = promisify(execFile);
 const loadModule = createRequire(import.meta.url);
 let storeMode;
+
+// Values outside this vocabulary can contain session IDs, paths or chat text.
+const rpcCodes = new Set(["runtime_error", "internal_error", "runtime_timeout", "invalid_argument",
+  "unknown_method", "method_not_found", "tab_not_found", "worktree_not_found", "not_found",
+  "permission_denied", "unauthorized", "forbidden", "unsupported", "structured_agent_session_unsupported",
+  "unavailable", "timeout", "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT", "runtime_unavailable",
+  "invalid_params", "invalid_request", "runtime_incompatible", "remote_runtime_unavailable",
+  "incompatible_runtime", "runtime_rpc_failed", "runtime_operation_failed", "unknown_error", "bad_request", "session_not_found", "conflict",
+  "clientCapabilityMissing", "agent_session_not_found", "operation_failed", "request_failed"]);
+function failureDetails(error) {
+  if (error instanceof ModuleDiagnostic) return error.message.includes(" · runtime-environment-store-worker-entry.js · ")
+    ? "missing-store-worker" : "module-missing";
+  if (error?.name === "AbortError") return "aborted";
+  if (error?.name === "TimeoutError") return "timeout";
+  const code = error?.code ?? error?.response?.error?.code;
+  const tokens = String(error?.message ?? "").slice(0, 512).split(/[^a-zA-Z0-9_]+/);
+  const reason = [...new Set([...tokens, error?.data?.reason].filter(k => rpcCodes.has(k) && k !== code))];
+  return "code=" + (rpcCodes.has(code) ? code : code ? "redacted" : "none") +
+    " reason=" + (reason.join(",") || "unknown");
+}
 
 // Keep only fixed step labels and outcomes. Never stringify parameters, RPC
 // results or exceptions, even on failure. The buffer lives with the worker.
@@ -40,13 +61,7 @@ function diagnosticLog() {
       log(step + " ok " + (Date.now() - start) + "ms");
       return value;
     } catch (error) {
-      const reason = error instanceof ModuleDiagnostic
-        ? (error.message.includes(" · runtime-environment-store-worker-entry.js · ")
-          ? " missing-store-worker" : " module-missing")
-        : error?.name === "AbortError" ? " aborted" : error?.name === "TimeoutError" ? " timeout"
-        : ["invalid_argument", "not_found", "permission_denied", "unavailable", "timeout",
-          "ECONNRESET", "ECONNREFUSED", "ETIMEDOUT"].includes(error?.code) ? " " + error.code : "";
-      log(step + " failed" + reason + " " + (Date.now() - start) + "ms");
+      log(step + " failed " + failureDetails(error) + " " + (Date.now() - start) + "ms");
       throw error;
     }
   }
@@ -196,6 +211,7 @@ export function runtime(environment = null, execute = runCli) {
         if (environment !== null) storeMode ??= prepareRemoteStore(loadModule, paths.client);
         const { RuntimeClient } = loadModule(paths.client);
         client = new RuntimeClient(paths.profile, timeout, null, environment);
+        if (environment !== null) enablePairedChat(client, paths.client);
       }
       result = (await client.call(method, params, options)).result;
     } catch (cause) {
@@ -203,8 +219,13 @@ export function runtime(environment = null, execute = runCli) {
       const stage = !client ? "加载 RuntimeClient" : environment === null ? "本机调用" : "远程调用";
       throw new ModuleDiagnostic(cause, stage, method);
     }
-    if (method === "session.tabs.activate" && result?.activeTabId === params.tabId)
-      inventory.remember(params.worktree.slice(3), params.tabId);
+    if (method === "session.tabs.activate" && result?.activeTabId === params.tabId) {
+      const workspace = params.worktree.slice(3);
+      const session = result.tabs?.find(t => t.id === result.activeTabId)?.sessionId;
+      if (environment === null || ((!result.worktree || result.worktree === workspace) &&
+          (!session || !params.tabId.startsWith("agent-session:") || params.tabId === "agent-session:" + session)))
+        inventory.remember(workspace, params.tabId);
+    }
     return result;
   };
 }
@@ -898,7 +919,23 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       // exist only on its server, without a local Host API workspace ID.
       let workspaceId = workspace, current;
       const pairedWorkspace = server && !botFolder && op !== "close";
-      if (pairedWorkspace || op === "restore" || (botFolder && op === "select")) {
+      let initialInventory, projection, initialWindow;
+      if (pairedWorkspace && op === "select") {
+        // All three reads are independent. No write until all identities match.
+        const [snapshot, inventory, mapping] = await Promise.all([
+          request("worktree.ps", {}), request("chat.inventory"),
+          diagnostics.measure(log, "workspace.list", () => orca.host.call("workspace.list"))
+            .then(async list => {
+              if (!list.truncated && !list.workspaces.some(w => w.hostId === server.host))
+                initialWindow = await diagnostics.measure(log, "window.list",
+                  () => call("client.workspace", null, { signal }));
+              return list;
+            }),
+        ]);
+        current = snapshot.worktrees.find(w => w.worktreeId === workspace && !w.isArchived);
+        initialInventory = inventory;
+        projection = mapping;
+      } else if (pairedWorkspace || op === "restore" || (botFolder && op === "select")) {
         const { worktrees } = await request("worktree.ps", {});
         current = worktrees.find(w => w.worktreeId === workspace && !w.isArchived);
       }
@@ -906,7 +943,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         if (!current?.path || (!botChat && (current.bot || current.repoId !== project)) ||
             (botChat && op === "select" && (!botRow || current.bot?.trim() !== botRow.bot)))
           throw Error("远程工作区已变更，请刷新");
-        const { workspaces, truncated } = await diagnostics.measure(log, "workspace.list",
+        const { workspaces, truncated } = projection ?? await diagnostics.measure(log, "workspace.list",
           () => orca.host.call("workspace.list"));
         const matches = workspaces.filter(w => w.hostId === server.host && w.path === current.path);
         workspaceId = matches[0]?.id ?? null;
@@ -967,7 +1004,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       if (op === "select" && botFolder && botRow.backgroundSession) {
         target = { sessionId: botRow.backgroundSession };
       } else if (op === "close" || op === "select") {
-        const frame = (await request("chat.inventory")).snapshots.find(
+        const frame = (initialInventory ?? await request("chat.inventory")).snapshots.find(
           (x) => x.worktree === workspace,
         );
         target = frame?.tabs.find(
@@ -1008,7 +1045,9 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           if (workspaceId === null) {
             const reason = stopped?.();
             if (reason) throw Error(reason);
-            const view = await diagnostics.measure(log, "window.list", () => call("client.workspace", null, { signal }));
+            const view = initialWindow ?? await diagnostics.measure(log, "window.list",
+              () => call("client.workspace", null, { signal }));
+            initialWindow = undefined;
             const status = !view ? "unknown" : view.hostId !== server.host ? "other-host"
               : view.workspaceKey !== nativeWorkspace ? "other-workspace" : "match";
             log("window " + status);
@@ -1022,11 +1061,28 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           (x) => x.worktreeId === workspace && x.isActive,
         );
       };
-      const activateTab = () => request("session.tabs.activate", {
-        worktree,
-        tabId: tab,
-        navigation: "all",
-      });
+      const activateTab = async () => {
+        try {
+          const result = await request("session.tabs.activate", { worktree, tabId: tab, navigation: "all" });
+          if (!server) return;
+          const match = (actual, expected) => !actual ? "missing" : actual === expected ? "match" : "mismatch";
+          const tabState = match(result?.activeTabId, tab);
+          const workspaceState = match(result?.worktree, workspace);
+          const sessionState = match(result?.sessionId, op === "restore" ? session : target.sessionId);
+          log("reply tab=" + tabState + " workspace=" + workspaceState + " session=" + sessionState);
+          if (tabState !== "match" || workspaceState === "mismatch" || sessionState === "mismatch")
+            throw Error("远程未确认目标聊天");
+        } catch (error) {
+          if (server && !signal.aborted && !stopped?.()) {
+            try {
+              log("failure window=" + (await active() ? "match" : "mismatch") + " visible-tab=unknown");
+            } catch (probe) {
+              log("failure window=unknown visible-tab=unknown " + failureDetails(probe));
+            }
+          }
+          throw error;
+        }
+      };
       // Showing the workspace first can mark its previously selected chat as read.
       const unmapped = pairedWorkspace && workspaceId === null;
       if (op === "select" && !botFolder && !unmapped) await activateTab();
@@ -1046,16 +1102,22 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
             () => orca.host.call("workspace.open", { workspaceId }));
           if (!result?.opened) throw Error("当前客户端未打开工作区");
         }
-        for (let i = 0; !(await active()); i++) {
-          if (i === 15 && unmapped) throw Error("当前客户端未切换到远程工作区");
-          if (i === 15)
-            throw Error(op === "restore" ? "已恢复对话，但工作区切换未完成" : "工作区切换未完成");
-          await delay(100);
+        async function waitForWorkspace() {
+          for (let i = 0; !(await active()); i++) {
+            if (i === 15 && unmapped) throw Error("当前客户端未切换到远程工作区");
+            if (i === 15)
+              throw Error(op === "restore" ? "已恢复对话，但工作区切换未完成" : "工作区切换未完成");
+            await delay(100);
+          }
         }
+        const verify = unmapped && (op === "select" || op === "restore");
+        const [, refreshed] = await Promise.all([
+          waitForWorkspace(), verify ? request("chat.inventory", { verifyAfterOpen: true }) : undefined,
+        ]);
         if (op === "select" || (unmapped && op === "restore")) {
           // Mounting may restore the workspace's former tab. Check the layout
           // without the selection cached before workspace.open.
-          const inventory = await request("chat.inventory", { verifyAfterOpen: true });
+          const inventory = refreshed ?? await request("chat.inventory", { verifyAfterOpen: true });
           const frame = inventory.snapshots.find(x => x.worktree === workspace);
           if (!frame?.tabs?.some(t => t.id === tab && t.sessionId === (op === "restore" ? session : target.sessionId)))
             throw Error("标签页已不存在或已变更");
@@ -1089,6 +1151,14 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           openedSession = result.sessionId;
         } else if (op === "restore" || unmapped) {
           await activateTab();
+        }
+        // A remote inventory only echoes our remembered selection. The actual
+        // acknowledgement above is stronger and avoids another CLI round trip.
+        if (unmapped && !botChat) {
+          if (!(await active())) throw Error("当前客户端未切换到远程工作区");
+          log("tab match source=reply visible-tab=unknown");
+          selected = true;
+          return { ok: true, tab };
         }
         // Allow delayed layout writes after activation. The shortcut's
         // independent cancellation deadline still bounds keyboard navigation.
@@ -1136,6 +1206,17 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       selected = true;
       return { ok: true };
     } catch (error) {
+      const reason = new Map([
+        ["远程工作区已变更，请刷新", "workspace-changed"],
+        ["工作区切换未完成", "workspace-unconfirmed"],
+        ["标签页已不存在或已变更", "stale-tab"],
+        ["远程未确认目标聊天", "activation-unconfirmed"],
+        ["当前客户端未切换到远程工作区", "client-workspace-unconfirmed"],
+        ["当前客户端无法唯一识别此远程工作区", "ambiguous-workspace"],
+        ["对话未切换，请重试", "tab-unconfirmed"],
+        ["Orca 原生聊天协议不可用", "chat-protocol-unavailable"],
+      ]).get(error.message);
+      log("action rejected " + (reason ?? failureDetails(error)));
       if (error instanceof ModuleDiagnostic) return { ok: false, error: error.message, diagnostic: true };
       return {
         ok: false,

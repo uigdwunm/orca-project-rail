@@ -26,6 +26,14 @@ function connection(host, call) {
       return { worktrees: result.worktrees.map(w => ({
         ...w, worktreeId: key(w.worktreeId), repoId: key(w.repoId),
       })) };
+    if (method === "session.tabs.activate") {
+      const active = result?.tabs?.find(t => t.id === result.activeTabId);
+      return {
+        activeTabId: key(result?.activeTabId),
+        worktree: key(result?.worktree),
+        sessionId: key(active?.sessionId),
+      };
+    }
     if (method === "worktree.activate")
       return { ...result, worktreeId: key(result?.worktreeId) };
     if (method === "agentSession.reveal")

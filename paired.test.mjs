@@ -17,6 +17,7 @@ function fixture(t) {
         assert.equal(id, "local");
         return client.view;
       }
+      m.onRead?.(method);
       if (m.wait) await m.wait;
       if (method === "plugins.list") return m.stats ? [{
         pluginKey: "local.project-rail", publisher: "local", status: "running", commands: [{ id: "readRailMetrics" }],
@@ -56,6 +57,7 @@ function fixture(t) {
       else {
         assert.equal(method, "session.tabs.activate");
         if (m.onActivate) m.onActivate();
+        return m.reply ?? { activeTabId: "tab" };
       }
       return {};
     };
@@ -562,7 +564,7 @@ test("诊断串联配对工作区、当前窗口、聊天和统计，不记录�
   b.stats = () => { throw Object.assign(Error("private-user secret-url"), { code: "sensitive-value" }); };
   await handlers.overview({ host: "runtime:b" });
   const log = await handlers.diagnostics();
-  assert.match(log, /Project Rail 0\.2\.5/);
+  assert.match(log, /Project Rail 0\.2\.6/);
   assert.match(log, /select.*remote[\s\S]*unmapped[\s\S]*worktree.activate.*ok[\s\S]*window.*match[\s\S]*session.tabs.activate.*ok[\s\S]*select.*ok.*ms/);
   assert.match(log, /plugins.invokeCommand.*failed/);
   assert.doesNotMatch(log, /private-user|secret-url|sensitive-value|runtime:b|rail-paired|same|shared|demo/);
@@ -570,4 +572,91 @@ test("诊断串联配对工作区、当前窗口、聊天和统计，不记录�
   const later = await handlers.diagnostics();
   assert.ok(later.split("\n").length <= 121);
   assert.doesNotMatch(later, /worktree.activate/);
+});
+
+test("远程点击并行读取工作区和会话，精确回执后无需第三次拉取清单", async t => {
+  const { start, handlers, client, b, writes } = fixture(t);
+  const dest = target((await start()).projects[2]);
+  client.workspaces = [];
+  client.view = { hostId: "runtime:b", workspaceKey: "w" };
+  const barrier = Promise.withResolvers(), reads = [];
+  b.wait = barrier.promise;
+  b.onRead = method => reads.push(method);
+  const action = handlers.action({ ...dest, op: "select" });
+  await settle();
+  const pending = [...reads];
+  barrier.resolve();
+  b.wait = undefined;
+  const result = await action;
+  assert.deepEqual(pending.sort(), ["chat.inventory", "worktree.ps"]);
+  assert.equal(result.ok, true);
+  assert.deepEqual(writes.map(w => w[1]), ["session.tabs.activate"]);
+  assert.equal((await handlers.diagnostics()).match(/chat.inventory ok/g).length, 1);
+});
+
+test("远程激活拒绝、错误标签和缺少回执都不能沿用旧高亮", async t => {
+  const { start, handlers, client, b } = fixture(t);
+  const dest = target((await start()).projects[2]);
+  client.workspaces = [];
+  client.view = { hostId: "runtime:b", workspaceKey: "w" };
+  const select = () => handlers.action({ ...dest, op: "select" });
+  b.onActivate = () => { throw Object.assign(Error("tab_not_found: PRIVATE_TITLE"), {
+    code: "runtime_error", data: { reason: "clientCapabilityMissing", id: "PRIVATE_ID" },
+  }); };
+  assert.equal((await select()).ok, false);
+  b.onActivate = null;
+  for (const reply of [{ activeTabId: "PRIVATE_TAB" }, {}, { activeTabId: "tab", worktree: "elsewhere" },
+    { activeTabId: "tab", tabs: [{ id: "tab", sessionId: "unrelated" }] }]) {
+    b.reply = reply;
+    assert.equal((await select()).ok, false);
+  }
+  const log = await handlers.diagnostics();
+  assert.match(log, /runtime_error.*tab_not_found.*clientCapabilityMissing/);
+  assert.match(log, /reply tab=mismatch/);
+  assert.match(log, /reply tab=missing/);
+  assert.match(log, /failure window=match/);
+  assert.doesNotMatch(log, /PRIVATE|elsewhere|unrelated/);
+});
+
+test("聊天传输保留预检、超时、取消与分段回复，不影响 CLI 的默认能力", async () => {
+  const { chatTransport } = await import("./paired-chat.mjs");
+  const sent = [], parts = [];
+  const base = {
+    CLI_CLIENT_CAPABILITIES: Object.freeze(["cli"]),
+    sendWebSocketRequest(...args) { parts.push(args); return { ok: true }; },
+  };
+  const modules = {
+    STRUCTURED_AGENT_SESSION_RUNTIME_CAPABILITY: "agent-session.structured.v1",
+    CLAUDE_STRUCTURED_AGENT_SESSION_RUNTIME_CAPABILITY: "claude",
+    STRUCTURED_AGENT_SESSION_REGISTERED_AGENTS_RUNTIME_CAPABILITY: "registered",
+    PI_STRUCTURED_DIALOGS_RUNTIME_CAPABILITY: "pi",
+    RUNTIME_RPC_READ_STAGED_REPLY_METHOD: "readPart",
+    sendRemoteRuntimeRequestOnSocket(...args) {
+      sent.push(args);
+      args[5]?.();
+      return { staged: sent.length === 1 };
+    },
+    readRuntimeRpcStagedReply(reply, read) { return reply.staged ? read({ part: 1 }) : reply; },
+  };
+  const tr = chatTransport(base, () => modules);
+  const signal = new AbortController().signal;
+  const args = [{}, "session.tabs.activate", { tabId: "agent-session:test" }, 3500];
+  const envelope = {}, selection = {};
+  let checks = 0;
+  const verify = () => { checks++; };
+  assert.deepEqual(await tr.sendWebSocketRequestWithStatusPreflight(
+    ...args, verify, envelope, selection, signal, 1700), { ok: true });
+  await tr.sendWebSocketRequest(...args, envelope, signal, 1600);
+  assert.equal(checks, 1);
+  assert.equal(sent.length, 2);
+  for (const [i, call] of sent.entries()) {
+    assert.deepEqual(call.slice(0, 5), [...args, envelope]);
+    assert.equal(call[6], signal);
+    assert.deepEqual(call[7], ["cli", "agent-session.structured.v1", "claude", "registered", "pi"]);
+    assert.equal(call[8], i ? undefined : selection);
+    assert.equal(call[12], i ? 1600 : 1700);
+  }
+  assert.equal(parts.length, 1);
+  assert.equal(parts[0][1], "readPart");
+  assert.deepEqual(base.CLI_CLIENT_CAPABILITIES, ["cli"]);
 });

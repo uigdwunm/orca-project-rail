@@ -30,7 +30,7 @@ orca plugin install uigdwunm/orca-project-rail --json
 
 ```sh
 mkdir -p .orca/dev/panel .orca/dev/media
-cp orca-plugin.json icon.png worker.mjs chat-tabs.mjs paired.mjs metrics.mjs platform.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
+cp orca-plugin.json icon.png worker.mjs chat-tabs.mjs paired.mjs paired-chat.mjs metrics.mjs platform.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
 cp panel/index.html panel/i18n.js panel/layout-sync.js .orca/dev/panel/
 cp media/*.png .orca/dev/media/
 orca plugin dev load .orca/dev --json
@@ -149,7 +149,7 @@ DSH 每 30 秒检查一次 ~/.dsh/sessions 下的 v3/v4 压缩日志，用 Node 
 
 本机通过 `agent-session-domain.db` 只读查询标签 ID，按 `orca-profile-index.json` 定位当前配置的 `profiles/<id>/profile-state.db`，只读查询工作区选中的标签组和标签 ID。插件确认切换后两秒内优先使用自己的选中记录，随后按布局校准。原生标签切换可能在后续刷新时才显示。配对服务器使用 CLI 窗格标识和插件最后确认的选择，另一台设备上的手动切换不一定反映在高亮中。
 
-Node worker 以当前用户身份运行。通过公开命令 `orca repo list`、`orca worktree ps` 和 `orca plugin list` 配合 `--environment <目标> --json` 读取本机和配对主机的项目列表、工作区快照和插件列表。切换到本机 Bot 对话后，通过 `orca plugin open` 配合 `--panel rail --environment local` 恢复侧边栏面板。仍通过 Orca 随附的 RuntimeClient 执行导航操作和调用远程统计命令。插件直接使用快照中的活动时间排序，不额外查询消息提纲或消息详情，不把消息正文发给面板。插件私有存储保存概览可见性、折叠、顺序、最近关闭记录和 Bot 对话标识。不改客户端文件。除 Orca 配对连接和上述按需 TLS 探测外，插件不主动访问外部服务。内部 Runtime 接口可能随版本变化。
+Node worker 以当前用户身份运行。通过公开命令 `orca repo list`、`orca worktree ps` 和 `orca plugin list` 配合 `--environment <目标> --json` 读取本机和配对主机的项目列表、工作区快照和插件列表。切换到本机 Bot 对话后，通过 `orca plugin open` 配合 `--panel rail --environment local` 恢复侧边栏面板。仍通过 Orca 随附的 RuntimeClient 执行导航操作和调用远程统计命令。仅在激活配对主机标签时，插件声明支持 Orca 读取聊天时使用的原生聊天格式。日志记录可识别的错误码和原因，并核对回执中的标签、工作区和会话。服务端确认无法证明当前窗口实际显示的聊天。插件直接使用快照中的活动时间排序，不额外查询消息提纲或消息详情，不把消息正文发给面板。插件私有存储保存概览可见性、折叠、顺序、最近关闭记录和 Bot 对话标识。不改客户端文件。除 Orca 配对连接和上述按需 TLS 探测外，插件不主动访问外部服务。内部 Runtime 接口可能随版本变化。
 
 ## 验证
 

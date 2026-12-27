@@ -126,6 +126,8 @@ function railStrings(locale) {
   // Worker warnings and command errors, never project names or chat titles.
   const messages = {
     "加载 RuntimeClient": "Loading RuntimeClient",
+    "远程未确认目标聊天": "The remote host did not confirm the selected chat.",
+    "Orca 原生聊天协议不可用": "Orca native chat protocol unavailable.",
     "远程调用": "Remote call",
     "本机调用": "Local call",
     "读取远程插件列表失败": "Could not list remote plugins",
