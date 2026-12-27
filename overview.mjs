@@ -109,7 +109,8 @@ export function tokenMeter(root = homedir() + "/.codex") {
       const speedOnly = Number.isSafeInteger(row.created) && row.created * 1000 >= day &&
         row.created * 1000 <= now && Number.isSafeInteger(row.tokens) && row.tokens >= 0;
       if (speedOnly) {
-        if (row.tokens) addUsage(total, row, row.tokens);
+        if (row.tokens === 0) continue;
+        addUsage(total, row, row.tokens);
         // SQLite timestamps have second precision. Keep the boundary second.
         if (updated * 1000 < now - 31000) continue;
       }

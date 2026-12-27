@@ -153,6 +153,8 @@ test("活跃新线程只回溯到速度基线，次日重新按午夜计算", as
     event(-60000, 500, 100) + event(-5000, 800, 160));
   const row = { thread: "new", path, tokens: 850, created: midnight / 1000 - 120,
     updated: midnight / 1000 - 5 };
+  const empty = await meter([{ ...row, tokens: 0, path: root + "/not-yet.jsonl" }], midnight - 5000);
+  assert.deepEqual(empty, { today: 0, parts: [], speed: 0, missing: 0 });
   const first = await meter([row], midnight - 4000);
   assert.deepEqual([first.today, first.speed, first.missing], [850, 2, 0]);
   await appendFile(path, event(-3000, 900, 190));
