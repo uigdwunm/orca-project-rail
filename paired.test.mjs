@@ -306,3 +306,73 @@ test("远程 Bot 打开请求不聚焦主机、不误报本机切换，也不触
     bot: "owner", chatId: "same", focus: false,
   }]));
 });
+
+test("Windows 仅报告本机且遗漏列表为空时，仍从配对 Mac 获取项目与聊天", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1000000 });
+  const handlers = {}, calls = [];
+  const hosts = [
+    { kind: "local", id: "local", name: "this machine", platform: "win32" },
+    { kind: "environment", id: "mac-id", name: "mac orca", platform: "darwin" },
+    { kind: "ssh", id: "ssh-id", name: "SSH" },
+  ];
+  const scope = { hostIds: ["local"], omittedHostIds: [] };
+  const local = async method => {
+    if (method === "repo.list") return { repos: [{ id: "home", displayName: "Home" }] };
+    if (method === "worktree.ps") return {
+      worktrees: [{ worktreeId: "w", repoId: "home", hostId: "local", agents: [] }], hostScope: scope,
+    };
+    if (method === "chat.inventory") return { snapshots: [{ worktree: "w", tabs: [] }] };
+    throw Error(method);
+  };
+  const dispose = register({ panels: { handle: (key, fn) => handlers[key] = fn, post() {} } },
+    local, null, null, {
+      getHosts: async () => hosts,
+      connect: id => runtime(id, async (_, args) => {
+        calls.push(args);
+        const command = args.slice(0, 2).join(" ");
+        const result = {
+          "repo list": { repos: [{ id: "home", displayName: "Home", addedAt: 1 }] },
+          "worktree ps": { worktrees: [{ worktreeId: "w", repoId: "home", hostId: "local",
+            isActive: true, isArchived: false, agents: [] }], hostScope: scope },
+          "agent list": { agents: [{ kind: "chat", worktreeId: "w", orcaSessionId: "chat",
+            paneKey: "structured-agent-session-chat:0", title: "Mac chat", state: "working" }], truncated: false },
+          "plugin list": { plugins: [] },
+        }[command];
+        return { stdout: JSON.stringify({ result }) };
+      }),
+    });
+  t.after(dispose);
+  const initial = await handlers.snapshot();
+  await settle();
+  await handlers.snapshot();
+  await settle();
+  const data = await handlers.snapshot();
+  assert.deepEqual(data.projects.map(p => [p.name, p.host]), [["Home", undefined], ["Home", "mac orca"]]);
+  assert.equal(data.projects[1].items[0].items[0].name, "Mac chat");
+  assert.notEqual(data.projects[0].items[0].key, data.projects[1].items[0].key);
+  assert.equal(initial.layoutComplete, false);
+  assert.equal(data.layoutComplete, true);
+  assert.ok(calls.every(a => a[3] === "mac-id"));
+  const reads = () => calls.filter(a => a[0] === "repo").length;
+  assert.equal(reads(), 1);
+  scope.hostIds.push("runtime:mac-id");
+  assert.equal((await handlers.snapshot({ poll: true })).projects.length, 1);
+  assert.equal(reads(), 1);
+
+  scope.hostIds.pop();
+  assert.equal((await handlers.snapshot({ poll: true })).layoutComplete, false);
+  await settle();
+  assert.equal((await handlers.snapshot()).projects.length, 2);
+  const [mac] = hosts.splice(1, 1);
+  t.mock.timers.tick(61000);
+  await handlers.snapshot();
+  await settle();
+  assert.equal((await handlers.snapshot()).projects.length, 1);
+  hosts.push(mac);
+  t.mock.timers.tick(61000);
+  await handlers.snapshot();
+  await settle();
+  await handlers.snapshot();
+  await settle();
+  assert.equal((await handlers.snapshot()).projects.length, 2);
+});

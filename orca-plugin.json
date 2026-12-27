@@ -9,7 +9,7 @@
     { "path": "media/usage.png", "alt": "The overview shows today’s token usage by provider and model, alongside system load." },
     { "path": "media/recent.png", "alt": "The recently closed list shows each chat’s title, workspace and closing time." }
   ],
-  "version": "0.2.1",
+  "version": "0.2.2",
   "license": "MIT",
   "description": "Manage projects, workspaces, and bot chats in one Orca sidebar. Jump to chats that need input, track token usage, and restore recently closed chats.",
   "engines": { "orca": ">=1.4.316" },

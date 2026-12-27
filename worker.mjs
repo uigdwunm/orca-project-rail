@@ -33,8 +33,10 @@ function projectList({ repos } = {}) {
 function workspaceSnapshot(result) {
   const { worktrees, hostScope, truncated } = result ?? {};
   const omitted = hostScope?.omittedHostIds;
+  const covered = hostScope?.hostIds;
   if (!Array.isArray(worktrees) ||
     (truncated !== undefined && typeof truncated !== "boolean") ||
+    (covered !== undefined && (!Array.isArray(covered) || covered.some(id => typeof id !== "string"))) ||
     (omitted !== undefined && (!Array.isArray(omitted) || omitted.some(id => typeof id !== "string"))) ||
     worktrees.some(w =>
       typeof w?.worktreeId !== "string" || !w.worktreeId ||
@@ -235,10 +237,12 @@ export function makeReader(call, {
   changed,
 } = {}) {
   let catalog, names = new Map(), checkedHosts, loadingHosts;
+  let hostsKnown = !paired || !getHosts;
 
   async function refreshHosts() {
     try {
       names = hostNames(await getHosts());
+      hostsKnown = true;
       changed?.();
     } catch (error) {
       console.warn("主机名读取失败，沿用缓存或主机 ID", error.code || error.name);
@@ -439,22 +443,28 @@ export function makeReader(call, {
       }
     }
     const hidden = [...catalog.hiddenProjectIds];
-    const hasServers = paired && omitted.some(id => id.startsWith("runtime:"));
-    if (getHosts && (hasServers || (!navigation && projects.some(p => p.host))) &&
+    if (getHosts && (paired || (!navigation && projects.some(p => p.host))) &&
         !loadingHosts && (checkedHosts == null || now() - checkedHosts >= 60000))
       loadingHosts = refreshHosts();
     // A shortcut may be the first read with no visible panel to warm the cache.
     const until = performance.now() + 400;
-    if (navigation && hasServers && loadingHosts && !names.size)
+    if (navigation && paired && loadingHosts && !hostsKnown)
       await Promise.race([loadingHosts, delay(400, null, { ref: false })]);
+    // Some clients return only ["local"] with an empty omittedHostIds list.
+    // Discover paired servers independently and query each uncovered host once.
+    const missingHosts = new Set(omitted);
     if (paired) {
-      const pending = paired.sync(omitted, names, resume || poll || (structure && !navigation));
+      const covered = new Set(hostScope?.hostIds);
+      for (const w of worktrees) if (w.hostId) covered.add(w.hostId);
+      for (const id of names.keys())
+        if (id.startsWith("runtime:") && !covered.has(id)) missingHosts.add(id);
+      const pending = paired.sync(missingHosts, names, resume || poll || (structure && !navigation));
       if (navigation && pending.length)
         await Promise.race([Promise.all(pending), delay(Math.max(1, until - performance.now()), null, { ref: false })]);
     }
-    const remote = paired?.merge(omitted, projects, botProject, bots, hidden, incompleteWorkspaces);
+    const remote = paired?.merge(missingHosts, projects, botProject, bots, hidden, incompleteWorkspaces);
     const missing = remote?.missing ?? omitted.length;
-    const layoutComplete = !truncated && !missing;
+    const layoutComplete = hostsKnown && !truncated && !missing;
     warning = [warning, missing ? "部分主机的工作区未返回" : "", ...(remote?.warnings ?? [])]
       .filter(Boolean).join(" · ");
     // Stable sort preserves source order for ties and missing activity.
@@ -563,10 +573,10 @@ export function deactivate() {
 }
 
 export default function activate(orca) {
-  disposeWorker = register(orca, runtime(), loadUsage, readDispatches);
+  disposeWorker = register(orca, runtime(), loadUsage, readDispatches, { getHosts: listHosts });
 }
 
-export function register(orca, call, load, loadTasks, { connect = runtime, getHosts = listHosts } = {}) {
+export function register(orca, call, load, loadTasks, { connect = runtime, getHosts } = {}) {
   function reportStorageFailure(error) {
     const type = error.cause instanceof TypeError ? "TypeError"
       : error.cause instanceof RangeError ? "RangeError" : "Error";
@@ -623,6 +633,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
   const metrics = remoteMetrics(connect, changed);
   let hostList, checked, loading;
   function hosts() {
+    if (!getHosts) return [];
     if (hostList && Date.now() - checked < 60000) return hostList;
     return loading ??= Promise.resolve().then(getHosts).then(list => {
       checked = Date.now();
@@ -645,7 +656,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
     return { ...data, hosts: options };
   });
   const read = makeReader(call, {
-    paired, metrics, changed, getHosts: hosts,
+    paired, metrics, changed, getHosts: getHosts ? hosts : null,
     usage,
     trackRecent: recent,
     monitor: responseMonitor(),

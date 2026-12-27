@@ -82,7 +82,7 @@ export function pairedServers(connect, makeReader, changed, now = Date.now) {
 
   function sync(omitted, names, force) {
     for (const host of states.keys())
-      if (!omitted.includes(host) || !names.has(host)) states.delete(host);
+      if (!omitted.has(host) || !names.has(host)) states.delete(host);
     const pending = [];
     for (const host of omitted) {
       if (!host.startsWith("runtime:") || !names.has(host)) continue;
@@ -106,7 +106,7 @@ export function pairedServers(connect, makeReader, changed, now = Date.now) {
   function merge(omitted, projects, botProject, bots, hidden, incomplete) {
     if (!states.size) {
       focused = null;
-      return { missing: omitted.length, warnings: [] };
+      return { missing: omitted.size, warnings: [] };
     }
     const local = [...projects, botProject].flatMap(p => p.items).find(w => w.active);
     const selection = JSON.stringify([local?.key, local?.items.find(t => t.active)?.key]);
