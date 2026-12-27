@@ -6,7 +6,8 @@ import { createLayout } from "./layout.mjs";
 import { makeReader, register } from "./worker.mjs";
 
 const html = readFileSync(new URL("./panel/index.html", import.meta.url), "utf8");
-const script = readFileSync(new URL("./panel/layout-sync.js", import.meta.url), "utf8") + html.split("<script>")[1].split("</script>")[0];
+const script = readFileSync(new URL("./panel/i18n.js", import.meta.url), "utf8")
+  + readFileSync(new URL("./panel/layout-sync.js", import.meta.url), "utf8") + html.split("<script>")[1].split("</script>")[0];
 const project = JSON.stringify(["root", "p"]);
 const workspace = key => JSON.stringify([project, key]);
 
@@ -64,7 +65,7 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
     };
     clients.add((name, data) => channel.receive(name, data));
     const element = {
-      classList: { add() {}, remove() {} }, focus() {},
+      dataset: {}, classList: { add() {}, remove() {} }, focus() {},
       cloneNode: () => ({ ...element, setAttribute() {}, remove() {} }),
       setPointerCapture() {}, hasPointerCapture: () => false,
       style: { setProperty() {} }, children: [], close() {},
@@ -94,6 +95,7 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
     `), {
       crypto: { getRandomValues: array => crypto.getRandomValues(array) }, clearTimeout, setInterval() {}, innerHeight: 500,
       document: {
+        documentElement: {}, querySelectorAll: () => [],
         body: { ...element, append() {} },
         querySelector: () => element,
         addEventListener(name, fn) { if (name === "click") click = fn; },
@@ -101,6 +103,7 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
       window: { addEventListener() {}, scrollBy() {} },
       ResizeObserver: class { observe() {} },
       orca: {
+        locale: "zh-CN",
         on() {}, host: { call: async () => ({}) },
         plugin: {
           on: (name, fn) => (listeners[name] = fn),

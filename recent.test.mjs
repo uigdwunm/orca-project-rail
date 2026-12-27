@@ -139,7 +139,7 @@ test("旧历史读取挂起时可导航、关闭和重开，恢复后去重并�
   });
   const initial = handlers.snapshot();
   try {
-    assert.equal(await handlers.nextUnread(), "已切换对话");
+    assert.equal(await handlers.nextUnread(), "Chat switched");
     assert.deepEqual(recentIds(await initial), []);
     assert.equal((await handlers.action({
       op: "select", project: "p", workspace: "a", tab: "first",
@@ -177,7 +177,7 @@ test("历史慢写不占导航队列，在途重开后按顺序保存最新历�
   const refresh = handlers.snapshot();
   try {
     await started.promise;
-    assert.equal(await handlers.nextUnread(), "已切换对话");
+    assert.equal(await handlers.nextUnread(), "Chat switched");
     assert.deepEqual(recentIds(await refresh), ["closing"]);
     frame.tabs.push(closed);
     assert.deepEqual(recentIds(await handlers.snapshot()), []);

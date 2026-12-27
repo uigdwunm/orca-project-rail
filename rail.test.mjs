@@ -92,7 +92,7 @@ test("后台服务保留上轮耗时，清除等待告警和网络探测，重�
   const row = projects[1].items[0].items.find((item) => item.active);
   assert.equal(row.state, "monitoring");
   assert.equal(stateOf({ state: "monitoring" }), "monitoring");
-  assert.equal(response.status, "后台运行");
+  assert.equal(response.status, "background");
   assert.equal(response.ms, 8483);
   assert.equal(response.waiting, null);
   assert.equal(response.probeSince, undefined);
@@ -139,7 +139,8 @@ import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
 const html = readFileSync(new URL("./panel/index.html", import.meta.url), "utf8");
-const script = readFileSync(new URL("./panel/layout-sync.js", import.meta.url), "utf8")
+const script = readFileSync(new URL("./panel/i18n.js", import.meta.url), "utf8")
+  + readFileSync(new URL("./panel/layout-sync.js", import.meta.url), "utf8")
   + html.split("<script>")[1].split("</script>")[0];
 
 test("面板事件触发查询，合并突发通知并补查读取期间的事件", async () => {
@@ -174,7 +175,7 @@ test("面板事件触发查询，合并突发通知并补查读取期间的事�
     },
   };
   const element = {
-    style: { setProperty() {} },
+    dataset: {}, style: { setProperty() {} },
     getBoundingClientRect: () => ({ bottom: 80 }),
     querySelectorAll: () => [],
     querySelector: () => ({}),
@@ -198,6 +199,7 @@ test("面板事件触发查询，合并突发通知并补查读取期间的事�
   };
   const panel = { removeAttribute() {} };
   const document = {
+    documentElement: {}, querySelectorAll: () => [],
     hidden: false,
     querySelector: (s) =>
       s === "#usage-tip"
@@ -222,6 +224,7 @@ test("面板事件触发查询，合并突发通知并补查读取期间的事�
     },
   };
   const orca = {
+    locale: "zh-CN",
     on: (key, fn) => listeners.set(key, fn),
     host: { call: async () => ({}) },
     plugin: {
@@ -336,22 +339,22 @@ test("面板事件触发查询，合并突发通知并补查读取期间的事�
     bindResponse(chat, { state, response: r });
     syncClock();
   }
-  display({ status: "已输出", speed: 42, waiting: Date.now() - 6000 });
+  display({ status: "output", speed: 42, waiting: Date.now() - 6000 });
   assert.equal(latency.textContent, "42 tok/s");
   assert.equal(response.textContent, "已输出");
-  for (const status of ["执行命令", "编辑文件", "推理更新", "并行工具"]) {
+  for (const [status, expected] of [["command", "执行命令"], ["editing", "编辑文件"], ["reasoning", "推理更新"], ["parallel", "并行工具"]]) {
     display({ status, speed: 42 });
-    assert.equal(response.textContent, status);
+    assert.equal(response.textContent, expected);
     assert.equal(latency.textContent, "");
   }
-  display({ status: "等待中", waiting: Date.now() - 6000, speed: 42 });
+  display({ status: "waiting", waiting: Date.now() - 6000, speed: 42 });
   assert.match(latency.textContent, /^[67]s$/);
   assert.equal(response.textContent, "等待中");
-  display({ status: "等待中", waiting: Date.now() - 12000 });
+  display({ status: "waiting", waiting: Date.now() - 12000 });
   assert.match(latency.textContent, /^1[23]s$/);
   assert.equal(typeof clock, "function");
   display({
-    status: "刚重试", retries: 2, ms: 3210, n: 2,
+    status: "retrying", retries: 2, ms: 3210, n: 2,
     trend: [6420, 3210],
     median: 3210, p90: 3210, time: Date.now(),
   });
@@ -369,15 +372,15 @@ test("面板事件触发查询，合并突发通知并补查读取期间的事�
   assert.equal(tip.textContent, "暂不支持");
   listeners.get("pointerout")({ relatedTarget: null });
   const since = Date.now() - 32000;
-  display({ status: "疑似卡住", waiting: since, probeSince: since });
+  display({ status: "stalled", waiting: since, probeSince: since });
   assert.match(response.textContent, /疑似卡住 3[23]s/);
   assert.equal(latency.textContent, "探测中");
   finishProbe({ ms: 215 });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(latency.textContent, "网络 215ms");
   assert.equal(latency.dataset.tone, "");
-  display({ status: "疑似卡住", waiting: since, probeSince: since });
-  display({ status: "正常", ms: 2100 }, "new");
+  display({ status: "stalled", waiting: since, probeSince: since });
+  display({ status: "normal", ms: 2100 }, "new");
   finishProbe({ error: "超时" });
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(latency.textContent, "首响应 2.10s");
@@ -610,7 +613,7 @@ test("子线程和多级后代只计入父对话一次，包含已关闭线程",
   assert.equal(w.items.find((t) => t.name === "older").tokens, 125);
   assert.deepEqual(w.items.find((t) => t.name === "older").agents, [
     { name: "Orion", state: "closed", tokens: 20 },
-    { name: "子智能体 2", state: "open", tokens: 5 },
+    { name: null, state: "open", tokens: 5 },
   ]);
   assert.equal(w.items.find((t) => t.name === "newer").agents, undefined);
   assert.equal(w.tokens, 125);
@@ -645,14 +648,14 @@ test("今日用量跨午夜按差值计算，去重并只用近 30 秒输出计�
     row = { thread: "a", path, updated: midnight / 1000 + 40 };
   assert.deepEqual(await meter([row, row], midnight + 41000), {
     today: 600,
-    parts: [{ provider: "Codex", model: "未知模型", tokens: 600 }],
+    parts: [{ provider: "Codex", model: null, tokens: 600 }],
     speed: 2,
     missing: 0,
   });
   appendFileSync(path, event(42000, 900, 120));
   assert.deepEqual(await meter([row], midnight + 43000), {
     today: 700,
-    parts: [{ provider: "Codex", model: "未知模型", tokens: 700 }],
+    parts: [{ provider: "Codex", model: null, tokens: 700 }],
     speed: 3,
     missing: 0,
   });
@@ -664,7 +667,7 @@ test("今日用量跨午夜按差值计算，去重并只用近 30 秒输出计�
     ),
     {
       today: 700,
-      parts: [{ provider: "Codex", model: "未知模型", tokens: 700 }],
+      parts: [{ provider: "Codex", model: null, tokens: 700 }],
       speed: 0,
       missing: 1,
     },
@@ -745,7 +748,7 @@ test("DSH 多帧、嵌套子会话和编排 Worker 按模型汇总，重复关�
   const today = await tokenMeter()([...rows, ...rows], day + 31000);
   assert.equal(today.today, 35);
   assert.equal(today.speed, 0);
-  assert.equal(today.parts.find((x) => x.model === "未知模型").tokens, 20);
+  assert.equal(today.parts.find((x) => x.model === null).tokens, 20);
   const parent = { sessionId: "parent" },
     worker = { sessionId: "worker" },
     w = { key: "w", items: [parent, worker] },
@@ -1333,8 +1336,8 @@ test("布局未读完时前进和后退直接按默认顺序导航", async () =>
     get: () => pending.promise, set() {},
   });
   try {
-    assert.equal(await handlers.nextUnread(), "已切换对话");
-    assert.equal(await handlers.previousChat(), "已切换对话");
+    assert.equal(await handlers.nextUnread(), "Chat switched");
+    assert.equal(await handlers.previousChat(), "Chat switched");
     assert.deepEqual(activations, ["1", "0"]);
   } finally {
     pending.resolve();
@@ -1382,7 +1385,7 @@ test("目标标签复核时取消，不再发出激活请求", async () => {
     if (method.endsWith(".activate")) writes.push(method);
     return call(method, args);
   });
-  assert.equal(await commands.nextUnread({}, { signal: controller.signal }), "已取消切换");
+  assert.equal(await commands.nextUnread({}, { signal: controller.signal }), "Navigation canceled");
   await commands.previousChat();
   assert.deepEqual(writes, []);
 });
@@ -1399,7 +1402,7 @@ test("快捷键期限包含排队时间，超时后即使查询返回也不补�
   const command = handlers.nextUnread();
   t.mock.timers.tick(1900);
   try {
-    assert.equal(await Promise.race([command, new Promise(resolve => setImmediate(resolve))]), "对话切换超时");
+    assert.equal(await Promise.race([command, new Promise(resolve => setImmediate(resolve))]), "Navigation timed out");
   } finally {
     release.resolve();
     await snapshot;
@@ -1443,7 +1446,7 @@ test("统计用量挂起时，列表和快捷键均可用", { timeout: 3000 }, a
   await entered.promise;
   try {
     assert.equal((await snapshot).projects[1].items[0].items[0].tokens, null);
-    assert.equal(await handlers.nextUnread(), "已切换对话");
+    assert.equal(await handlers.nextUnread(), "Chat switched");
     assert.deepEqual(activations, ["1"]);
   } finally {
     release.resolve();
@@ -1475,7 +1478,7 @@ test("后台未读可以快捷跳转，已读后只保留后台状态", async ()
   assert.deepEqual(activations, ["1"]);
   focus(0);
   tabs[1].chatStatus.mainAgent.stateStartedAt = 0;
-  assert.equal(await handlers.nextUnread(), "没有可切换的对话");
+  assert.equal(await handlers.nextUnread(), "No eligible chat");
 });
 
 test("后台监控优先采用原生未读标记，缺失时按主对话完成时间判断", async () => {
@@ -1540,10 +1543,10 @@ test("完成未读按顺序循环，连续回退跳过关闭项，失败保留�
   setFailure(false);
   tabs.shift();
   await handlers.previousChat();
-  assert.equal(await handlers.previousChat(), "没有可返回的对话");
+  assert.equal(await handlers.previousChat(), "No previous chat");
   tabs[2].chatStatus = { state: "failed" };
   tabs[0].chatStatus = { state: "interrupted" };
-  assert.equal(await handlers.nextUnread(), "没有可切换的对话");
+  assert.equal(await handlers.nextUnread(), "No eligible chat");
   assert.deepEqual(activations, ["0", "3", "4"]);
 });
 
@@ -1555,7 +1558,7 @@ test("观察到的手动切换只保留最近 20 步，回退不产生新的前�
   }
   for (let i = 0; i < 20; i++) await handlers.previousChat();
   assert.deepEqual(activations, Array.from({ length: 20 }, (_, i) => String(20 - i)));
-  assert.equal(await handlers.previousChat(), "没有可返回的对话");
+  assert.equal(await handlers.previousChat(), "No previous chat");
 });
 
 test("贴边按原顺序为上下两组留位，滚回原位解除，窄视口限制堆叠高度", () => {
@@ -1659,7 +1662,7 @@ test("快捷键跳过所有派发对话，包括等待确认和运行中的子�
   }));
   tabs[1].chatStatus = { state: "waiting" };
   tabs[2].chatStatus = { state: "working" };
-  assert.equal(await handlers.nextUnread(), "没有可切换的对话");
+  assert.equal(await handlers.nextUnread(), "No eligible chat");
 });
 
 test("工作区和对话默认留三项，保留选中、运行、未读和待处理项，按原顺序补位", () => {
@@ -1915,7 +1918,7 @@ test("右键菜单打开后后台行变成同 ID 原生行，旧菜单仍只能�
     },
     window: { addEventListener() {} },
     ResizeObserver: class { observe() {} },
-    orca: { plugin: { request: async (_, input) => { requests.push(input.op); return { ok: true }; } } },
+    orca: { locale: "zh-CN", plugin: { request: async (_, input) => { requests.push(input.op); return { ok: true }; } } },
   });
   const row = { id: 5, key: "agent-session:s", sessionId: "s", workspace: "folder:w" };
   const background = api.show({ ...row, backgroundSession: "s" });
@@ -1927,4 +1930,47 @@ test("右键菜单打开后后台行变成同 ID 原生行，旧菜单仍只能�
   await click({ target: { closest: () => menu } });
   await click({ target: { closest: () => native.button } });
   assert.deepEqual(requests, ["dismiss", "close"]);
+});
+
+test("侧栏按宿主首次回复的语言显示，其他语言默认英文，状态与数字不受翻译影响", async () => {
+  for (const [hostLocale, chinese] of [
+    ["zh-CN", true], ["zh-Hant-TW", true], ["en-US", false], ["fr-FR", false], [undefined, false],
+  ]) {
+    const orca = {
+      locale: chinese ? "en-US" : "zh-CN",
+      host: { async call() { orca.locale = hostLocale; return { value: true }; } },
+      plugin: { on() {} }, on() {},
+    };
+    const elements = [...html.matchAll(/data-(text|label)="(\w+)"/g)].map(([, kind, key]) => ({
+      dataset: { [kind]: key }, setAttribute(name, value) { this[name] = value; },
+    }));
+    const root = {}, tree = { dataset: {}, style: { setProperty() {} } };
+    const api = await runInNewContext(script.replace("void init();", `
+      setOverview = syncClock = refresh = refreshOverview = () => {};
+      init().then(() => ({ rowSummary, message, closeButton, projectLabel, tr }));
+    `), {
+      orca, setInterval() {}, window: { addEventListener() {} },
+      ResizeObserver: class { observe() {} },
+      document: {
+        documentElement: root, addEventListener() {}, querySelector: () => tree,
+        querySelectorAll: selector => elements.filter(el => selector === "[data-text]" ? el.dataset.text : el.dataset.label),
+        createElement: () => ({ dataset: {}, getAttribute() {}, querySelector() {}, setAttribute(k, v) { this[k] = v; } }),
+      },
+    });
+    assert.equal(root.lang, chinese ? "zh-CN" : "en-US");
+    assert.equal(tree.dataset.empty, chinese ? "暂无项目" : "No projects");
+    for (const el of elements) {
+      const text = el.textContent ?? el["aria-label"];
+      assert.ok(text && text !== (el.dataset.text ?? el.dataset.label));
+      assert.equal(/\p{Script=Han}/u.test(text), chinese);
+    }
+    const running = response => api.rowSummary({ state: "run", response }, 40000);
+    assert.equal(running({ status: "output", speed: 12 }).detail, "12 tok/s");
+    assert.equal(running({ status: "retrying", attempt: 3 }).state, chinese ? "重试 3" : "Retry 3");
+    assert.equal(running({ status: "waiting", waiting: 1000 }).state, chinese ? "疑似卡住" : "Possibly stuck");
+    assert.equal(api.closeButton({ backgroundSession: "s" }).title, chinese ? "从导航中移除" : "Remove from rail");
+    assert.equal(api.projectLabel({ name: "工作中" }), "工作中");
+    assert.equal(api.message("Bot 工作区已变更，请刷新"), chinese ? "Bot 工作区已变更，请刷新" : "Bot workspace changed. Please refresh.");
+    assert.equal(api.message("机器人 后台对话刷新失败（EIO）"), chinese ? "机器人 后台对话刷新失败（EIO）" : "机器人 — Background chat refresh failed (EIO)");
+  }
 });

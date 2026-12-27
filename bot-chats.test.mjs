@@ -159,7 +159,7 @@ test("快捷键已切换 Bot 时，侧栏恢复失败也不触发原生回退", 
   chats.push(chat("new"));
   await h.snapshot(event("done"));
   calls.length = 0;
-  assert.equal(await h.nextUnread(), "已切换对话");
+  assert.equal(await h.nextUnread(), "Chat switched");
   assert.ok(calls.includes("plugins.list"));
   assert.ok(calls.includes("bots.chats.open"));
   assert.ok(!calls.includes("bots.list") && !calls.includes("bots.chats"));
@@ -203,7 +203,7 @@ for (const via of ["快捷键", "点击"]) {
     }
     assert.equal(frame.activeTabId, "native");
     frame.activeTabId = "previous";
-    assert.equal(await h.previousChat(), "已切换对话");
+    assert.equal(await h.previousChat(), "Chat switched");
     assert.equal(frame.activeTabId, "native");
     assert.equal(posts.at(-1)[1].tab, "native");
   });
@@ -219,7 +219,7 @@ test("仅有事件时等待确认优先于完成未读和工作中，按状态�
   for (const [i, e] of events.entries()) chats.push({ ...chat(e.id), lastActivityAt: 100 + i });
   const { bots } = await h.snapshot({ events });
   assert.deepEqual(bots.items.map(t => t.state), ["wait", "wait", "new", "run"]);
-  assert.equal(await h.nextUnread(), "已切换对话");
+  assert.equal(await h.nextUnread(), "Chat switched");
   assert.equal(frame.tabs[0].sessionId, "new");
 });
 

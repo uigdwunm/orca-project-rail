@@ -8,17 +8,17 @@ const root = homedir() + "/.codex";
 const windowBytes = 2 * 1024 * 1024;
 
 const toolStages = {
-  exec: "执行命令",
-  exec_command: "执行命令",
-  shell: "执行命令",
-  apply_patch: "编辑文件",
-  wait: "等待工具",
-  sleep: "定时等待",
-  spawn_agent: "启动子任务",
-  request_user_input_async: "请求确认",
+  exec: "command",
+  exec_command: "command",
+  shell: "command",
+  apply_patch: "editing",
+  wait: "toolWait",
+  sleep: "sleep",
+  spawn_agent: "spawning",
+  request_user_input_async: "asking",
 };
 function toolStage(name) {
-  return typeof name === "string" && Object.hasOwn(toolStages, name) ? toolStages[name] : "工具执行";
+  return typeof name === "string" && Object.hasOwn(toolStages, name) ? toolStages[name] : "tool";
 }
 
 function consume(state, line) {
@@ -65,9 +65,9 @@ function consume(state, line) {
   state.progress = time;
   state.output =
     p.type === "message"
-      ? "已输出"
+      ? "output"
       : p.type === "reasoning"
-        ? "推理更新"
+        ? "reasoning"
         : null;
 }
 
@@ -118,34 +118,34 @@ export function responseStats(state, data, retries, now, started = 0, toolName) 
   const recent = retries?.filter((r) => r.time > now - 1800000);
   const retry = recent?.[0];
   const since = Math.max(started || 0, progress || 0);
-  let status = "空闲",
+  let status = "idle",
     waiting = null,
     attempt = null;
   if (state === "run") {
     if (tools?.size && progress >= started) {
-      status = tools.size > 1 ? "并行工具" : tools.values().next().value;
-      if (status === "工具执行") status = toolStage(toolName);
+      status = tools.size > 1 ? "parallel" : tools.values().next().value;
+      if (status === "tool") status = toolStage(toolName);
     } else if (
       retry?.time > now - 15000 &&
       retry.time > since &&
       retry.time > (last?.time ?? 0)
     ) {
-      status = "刚重试";
+      status = "retrying";
       attempt = retry.attempt;
     } else if (since > 0 && since <= now && since > (last?.time ?? 0)) {
       waiting = since;
       const age = now - since;
-      if (age >= 30000) status = "疑似卡住";
-      else if (age >= 10000) status = "响应较慢";
+      if (age >= 30000) status = "stalled";
+      else if (age >= 10000) status = "slow";
       else
         status =
-          output && progress >= started ? output : "等待中";
-    } else status = "进行中";
-  } else if (state === "monitoring") status = "后台运行";
-  else if (state === "wait") status = "待确认";
-  else if (state === "fail") status = "未完成";
+          output && progress >= started ? output : "waiting";
+    } else status = "running";
+  } else if (state === "monitoring") status = "background";
+  else if (state === "wait") status = "confirm";
+  else if (state === "fail") status = "unfinished";
   else if (state === "done" && last && now - last.time < 300000)
-    status = last.ms >= 5000 ? "较慢" : "正常";
+    status = last.ms >= 5000 ? "slowFirst" : "normal";
   return {
     status,
     trend: samples.map((s) => s.ms).reverse(),
@@ -258,7 +258,7 @@ export function responseMonitor(
   }
 
   function apply(targets, now = Date.now()) {
-    let current = { status: "空闲", hint: "当前未选中对话" };
+    let current = { status: "idle", hint: "当前未选中对话" };
     for (const t of targets) {
       const entry = cache.get(t.session);
       const stale = t.state === "run" && (entry?.changed || now - entry?.checked >= 10000);
@@ -281,7 +281,7 @@ export function responseMonitor(
         current = result;
         const since =
           result.waiting ??
-          (result.status === "刚重试"
+          (result.status === "retrying"
             ? Math.max(t.started || 0, entry.data.progress || 0)
             : null);
         if (

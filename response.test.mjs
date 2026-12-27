@@ -41,7 +41,7 @@ test("首次取十轮，半行只入账一次，未变化复用缓存，截断�
   const r = responseStats("done", first, [], now);
   assert.deepEqual(
     [r.trend.length, r.ms, r.median, r.p90, r.status],
-    [10, 5000, 2750, 4500, "较慢"],
+    [10, 5000, 2750, 4500, "slowFirst"],
   );
   assert.deepEqual(
     r.trend,
@@ -55,7 +55,7 @@ test("首次取十轮，半行只入账一次，未变化复用缓存，截断�
     [222, 5000],
   );
   const idle = responseStats("done", next, [], now + 300000);
-  assert.equal(idle.status, "空闲");
+  assert.equal(idle.status, "idle");
   assert.equal(idle.ms, 222);
   await writeFile(path, line("task_started", now));
   assert.equal((await readProgress(path, next)).samples.length, 0);
@@ -71,24 +71,24 @@ test("并行工具全部返回后重新计时，输出清除重试，等待确�
       line("function_call_output", now - 50000, { call_id: "a" }),
   );
   let data = await readProgress(path);
-  assert.equal(responseStats("run", data, [], now).status, "工具执行");
+  assert.equal(responseStats("run", data, [], now).status, "tool");
   await appendFile(
     path,
     line("custom_tool_call_output", now, { call_id: "b" }),
   );
   data = await readProgress(path, data);
   for (const [delay, status] of [
-    [0, "等待中"],
-    [10000, "响应较慢"],
-    [30000, "疑似卡住"],
+    [0, "waiting"],
+    [10000, "slow"],
+    [30000, "stalled"],
   ])
     assert.equal(responseStats("run", data, [], now + delay).status, status);
-  assert.equal(responseStats("wait", data, [], now + 40000).status, "待确认");
+  assert.equal(responseStats("wait", data, [], now + 40000).status, "confirm");
   const retries = [{ time: now + 100, attempt: 3 }];
   assert.equal(responseStats("run", data, retries, now + 200).attempt, 3);
   await appendFile(path, line("message", now + 300, { role: "assistant" }));
   data = await readProgress(path, data);
-  assert.equal(responseStats("run", data, retries, now + 400).status, "已输出");
+  assert.equal(responseStats("run", data, retries, now + 400).status, "output");
   assert.equal(responseStats("run", data, null, now + 400).retries, null);
 });
 
@@ -113,13 +113,13 @@ test("批量采样隔离前后台，完成后不再查询，切换后不串状�
   );
   const a = { session: "a", state: "done", row: { active: true } };
   const b = { session: "b", state: "run", row: { active: false } };
-  assert.equal((await monitor([a, b], now)).status, "空闲");
-  assert.equal(b.row.response.status, "刚重试");
+  assert.equal((await monitor([a, b], now)).status, "idle");
+  assert.equal(b.row.response.status, "retrying");
   b.row = { active: true };
   assert.equal((await monitor([b], now + 100)).attempt, 2);
-  assert.equal((await monitor([b], now + 16000)).status, "疑似卡住");
+  assert.equal((await monitor([b], now + 16000)).status, "stalled");
   b.state = "done";
-  assert.equal((await monitor([b], now + 17000)).status, "空闲");
+  assert.equal((await monitor([b], now + 17000)).status, "idle");
   await monitor([b], now + 40000);
   assert.deepEqual(batches, [["a", "b"], ["b"], ["b"]]);
 });
@@ -164,7 +164,7 @@ test("命令返回后更新推理阶段，不暴露工具输入", async (t) => {
   );
   let state = await readProgress(path);
   const stats = () => responseStats("run", state, [], now);
-  assert.equal(stats().status, "执行命令");
+  assert.equal(stats().status, "command");
   assert.ok(!JSON.stringify(stats()).includes("private"));
   await appendFile(
     path,
@@ -172,7 +172,7 @@ test("命令返回后更新推理阶段，不暴露工具输入", async (t) => {
       line("reasoning", now),
   );
   state = await readProgress(path, state);
-  assert.equal(stats().status, "推理更新");
+  assert.equal(stats().status, "reasoning");
 });
 
 test("每条对话只显示自己主线程近 30 秒的输出速度，读增量不重复计数", async t => {
@@ -216,7 +216,7 @@ test("状态连发即时更新，采样间隔内不重复读，不沿用上轮�
   );
   const t = { session: "a", state: "run", started: now - 60000, row: { active: true } };
   assert.equal((await monitor([t], now)).probeSince, now - 40000);
-  for (const [state, label] of [["wait", "待确认"], ["monitoring", "后台运行"], ["fail", "未完成"]]) {
+  for (const [state, label] of [["wait", "confirm"], ["monitoring", "background"], ["fail", "unfinished"]]) {
     t.state = state;
     const r = await monitor([t], now + 100);
     assert.equal(r.status, label);
@@ -225,7 +225,7 @@ test("状态连发即时更新，采样间隔内不重复读，不沿用上轮�
   t.state = "run";
   const old = await monitor([t], now + 150);
   assert.equal(old.waiting, null);
-  assert.equal(old.status, "进行中");
+  assert.equal(old.status, "running");
   assert.equal(old.probeSince, undefined);
   t.started = now + 200;
   const resumed = await monitor([t], now + 300);
@@ -239,16 +239,16 @@ test("状态连发即时更新，采样间隔内不重复读，不沿用上轮�
 });
 
 test("原生工具名仅补充执行中的未知工具，保留并行判断，不泄露名称", () => {
-  const data = { samples: [], tools: new Map([["a", "工具执行"]]), progress: now - 40000 };
+  const data = { samples: [], tools: new Map([["a", "tool"]]), progress: now - 40000 };
   const status = name => responseStats("run", data, [], now, 0, name).status;
-  assert.equal(status("shell"), "执行命令");
-  assert.equal(status("private"), "工具执行");
-  data.tools.set("b", "编辑文件");
-  assert.equal(status("shell"), "并行工具");
+  assert.equal(status("shell"), "command");
+  assert.equal(status("private"), "tool");
+  data.tools.set("b", "editing");
+  assert.equal(status("shell"), "parallel");
   data.tools.delete("a");
-  assert.equal(status("shell"), "编辑文件");
+  assert.equal(status("shell"), "editing");
   data.tools.clear();
-  assert.equal(status("shell"), "疑似卡住");
+  assert.equal(status("shell"), "stalled");
 });
 
 test("无开始时间的短回合不沿用旧卡顿，回到完成状态也会补读", async () => {
@@ -278,7 +278,7 @@ test("慢采样不靠旧进展触发探测，切换和重开后丢弃旧结果",
     async () => [],
     async () => {
       if (++reads === 2) await gate.promise;
-      return { samples: [], tools: new Map(), progress: now - 7000, output: "已输出" };
+      return { samples: [], tools: new Map(), progress: now - 7000, output: "output" };
     },
   );
   const a = { session: "a", state: "run", row: { active: true } };
@@ -306,11 +306,11 @@ test("后台线程查询失败时不阻塞，下一轮恢复后显示最近输�
       return [{ session: "a", id: "a", path: homedir() + "/.codex/a.jsonl" }];
     },
     async () => [],
-    async () => ({ samples: [], tools: new Map(), progress: now + 4500, output: "已输出" }),
+    async () => ({ samples: [], tools: new Map(), progress: now + 4500, output: "output" }),
   );
   const targets = [{ session: "a", state: "run", row: { active: true } }];
   await monitor.refresh(targets, now);
   assert.match(monitor.apply(targets, now).hint, /暂不可用/);
   await monitor.refresh(targets, now + 5000);
-  assert.equal(monitor.apply(targets, now + 10000).status, "已输出");
+  assert.equal(monitor.apply(targets, now + 10000).status, "output");
 });

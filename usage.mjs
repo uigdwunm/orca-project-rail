@@ -85,7 +85,7 @@ export async function loadUsage() {
 export function addUsage(target, row, tokens) {
   target.tokens = (target.tokens ?? 0) + tokens;
   const provider = row.provider ?? "Codex",
-    model = row.model || "未知模型";
+    model = row.model || null;
   const parts = (target.parts ??= []);
   const part = parts.find((p) => p.provider === provider && p.model === model);
   if (part) part.tokens += tokens;
@@ -179,7 +179,7 @@ export function usageTracker(load = loadUsage) {
       if (r.state) {
         const agents = chats.get(r.session).agents ??= [];
         agents.push({
-          name: (typeof r.nickname === "string" && r.nickname.trim()) || "子智能体 " + (agents.length + 1),
+          name: (typeof r.nickname === "string" && r.nickname.trim()) || null,
           state: r.state,
           tokens: r.tokens,
           ...(r.model ? { model: r.model } : {}),

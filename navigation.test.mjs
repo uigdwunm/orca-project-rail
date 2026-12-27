@@ -44,7 +44,7 @@ function fixture(count = 30, perGroup = 3) {
 
 test("90 条对话无候选、唯一候选、等待时间不同及回退均不查询消息", async () => {
   const { commands, messages, activations, waiting } = fixture();
-  assert.equal(await commands.nextUnread(), "没有可切换的对话");
+  assert.equal(await commands.nextUnread(), "No eligible chat");
   waiting("0b", 5);
   await commands.nextUnread();
   await commands.previousChat();
@@ -84,7 +84,7 @@ test("单组 90 条同级同时间候选冷启动直接切换，不读消息", a
     waiting(id);
     times.set(id, 10);
   }
-  assert.equal(await commands.nextUnread(), "已切换对话");
+  assert.equal(await commands.nextUnread(), "Chat switched");
   assert.deepEqual(activations, ["0b"]);
   assert.deepEqual(messages, []);
 });

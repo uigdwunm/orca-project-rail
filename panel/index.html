@@ -758,7 +758,7 @@
     color: var(--orca-foreground, #222);
   }
   #tree:empty:after {
-    content: "暂无项目";
+    content: attr(data-empty);
     color: var(--ink);
   }
   #overview {
@@ -841,45 +841,48 @@
 <aside>
   <div class="rail-top">
     <button id="overview-toggle" aria-controls="overview" aria-expanded="true" class="open">
-      <span>本机概览</span>
+      <span data-text="overview"></span>
       <svg class="arrow" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" /></svg>
     </button>
-    <section id="overview" aria-label="本机概览">
+    <section id="overview" data-label="overview">
       <div class="pair">
         <div id="today-stat">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
-          <span>今日 Token</span><b id="today">—</b>
+          <span data-text="today"></span><b id="today">—</b>
         </div>
-        <div><span>生成速度</span><b id="speed">—</b></div>
+        <div><span data-text="speed"></span><b id="speed">—</b></div>
       </div>
       <div class="metrics">
         <div><span>CPU</span><b id="cpu">—</b></div>
-        <div><span>内存</span><b id="memory">—</b></div>
-        <div><span>热状态</span><b id="heat">—</b></div>
-        <div><span>可用</span><b id="disk">—</b></div>
+        <div><span data-text="memory"></span><b id="memory">—</b></div>
+        <div><span data-text="heat"></span><b id="heat">—</b></div>
+        <div><span data-text="free"></span><b id="disk">—</b></div>
       </div>
     </section>
   </div>
   <div id="error" role="alert"></div>
   <div id="upper" class="edge"></div>
-  <div id="tree">正在读取…</div>
+  <div id="tree" data-text="loading"></div>
   <div id="lower" class="edge"></div>
 </aside>
 <div id="usage-tip" role="tooltip" hidden></div>
 <dialog id="recent" aria-labelledby="recent-title" aria-describedby="recent-project">
   <header>
-    <div><strong id="recent-title">最近关闭的对话</strong><div class="cut" id="recent-project"></div></div>
-    <button id="recent-dismiss" aria-label="关闭列表" autofocus>×</button>
+    <div><strong id="recent-title" data-text="recent"></strong><div class="cut" id="recent-project"></div></div>
+    <button id="recent-dismiss" data-label="closeList" autofocus>×</button>
   </header>
   <div id="recent-list"></div>
-  <p id="recent-empty">暂无最近关闭的对话</p>
+  <p id="recent-empty" data-text="noRecent"></p>
   <div id="recent-message" role="status"></div>
 </dialog>
 <div id="chat-menu" popover="manual">
-  <button data-act="close" autofocus>关闭对话</button>
+  <button data-act="close" autofocus data-text="close"></button>
 </div>
+<script src="./i18n.js"></script>
 <script src="./layout-sync.js"></script>
 <script>
+  const initialLocale = globalThis.orca?.locale;
+  let { zh, tr, message, locale } = railStrings(initialLocale);
   const $ = (s) => document.querySelector(s),
     tree = $("#tree");
   const paths = {
@@ -905,13 +908,13 @@
     paths[k] +
     '"/></svg>';
   const label = {
-    idle: "空闲",
-    fail: "执行失败",
-    run: "工作中",
-    monitoring: "AI 已完成，仍有后台任务运行",
-    wait: "等待确认",
-    new: "已完成 · 未读",
-    read: "已完成 · 已读",
+    idle: "idle",
+    fail: "failed",
+    run: "working",
+    monitoring: "monitoring",
+    wait: "needsInput",
+    new: "doneUnread",
+    read: "doneRead",
   };
   function rowStates(t) {
     if (t.taskParent && !["wait", "fail"].includes(t.state)) return [];
@@ -921,8 +924,8 @@
     const el = document.createElement("span");
     el.className = "sig";
     el.dataset.state = state;
-    el.title = label[state];
-    el.setAttribute("aria-label", label[state]);
+    el.title = tr(label[state]);
+    el.setAttribute("aria-label", tr(label[state]));
     if (state !== "read") el.innerHTML = icon(state);
     return el;
   }
@@ -985,11 +988,11 @@
       result = await request("layout", input);
     } catch (cause) {
       if (syncLayout.reject(input.operationId)) paintLayout();
-      alertUser(new Error("布局操作失败", { cause }));
+      alertUser(new Error(tr("layoutError"), { cause }));
       return;
     }
     receiveLayout(result);
-    if (!result.ok) alertUser("布局已变更，请刷新");
+    if (!result.ok) alertUser(tr("layoutChanged"));
   }
   function submitFold(p, w) {
     if (w) submitLayout({ type: "setWorkspaceFold", projectId: p.key, workspaceId: w.key, folded: w.fold });
@@ -1209,7 +1212,7 @@
       knownChats = nextChats;
       hasCompleteLayout ||= layoutComplete;
       previous = version;
-      alertUser(data.warning);
+      alertUser(message(data.warning));
       render();
       revealChat();
       pendingReveal = undefined;
@@ -1218,7 +1221,7 @@
       showResponse(null);
       structureChanged = true;
       previous = "";
-      alertUser("读取失败 " + e.message);
+      alertUser(tr("readError") + e.message);
     } finally {
       reading = false;
       flushPending();
@@ -1313,21 +1316,21 @@
   const seconds = (ms) => ms == null ? "—" : (ms / 1000).toFixed(2) + "s";
   function responseDetails(r, line) {
     if (!r || r.hint) {
-      usageTip.textContent = r?.hint ?? "AI 响应记录暂不可用";
+      usageTip.textContent = message(r?.hint) ?? tr("noResponse");
       return;
     }
-    line("Codex · 主线程", r.status);
-    if (r.speed) line("近 30 秒输出", r.speed + " tok/s");
-    if (r.waiting) line("最近进展", new Date(r.waiting).toLocaleTimeString(), true);
+    line(tr("main"), tr(r.status));
+    if (r.speed) line(tr("outputRate"), r.speed + " tok/s");
+    if (r.waiting) line(tr("progress"), new Date(r.waiting).toLocaleTimeString(locale), true);
     if (r.probeSince && !overview.hidden) {
       line("chatgpt.com · TLS", networkText(networkSample));
       if (networkSample?.checked)
-        line("探测时间", new Date(networkSample.checked).toLocaleTimeString(), true);
-      line("仅反映新连接可达性", "含解析和握手", true);
+        line(tr("probeTime"), new Date(networkSample.checked).toLocaleTimeString(locale), true);
+      line(tr("reach"), tr("handshake"), true);
     }
-    line("近 30 分钟重试", r.retries == null ? "不可用" : r.retries + " 次", true);
+    line(tr("retryCount"), r.retries == null ? tr("unavailable") : String(r.retries) + (zh ? " 次" : ""), true);
     const trend = r.trend ?? [];
-    line("首 Token · 最近 " + trend.length + " 轮", trend.length ? seconds(r.ms) : "暂无记录");
+    line(zh ? "首 Token · 最近 " + trend.length + " 轮" : "First token · Last " + trend.length, trend.length ? seconds(r.ms) : tr("noHistory"));
     if (trend.length) {
       const bars = document.createElement("div");
       bars.className = "trend";
@@ -1339,11 +1342,11 @@
         bars.append(bar);
       }
       usageTip.append(bars);
-      line("左旧右新 · 橙色 ≥ 5s", "峰值 " + seconds(max), true);
-      line("中位数 / P90", seconds(r.median) + " / " + seconds(r.p90), true);
-      line("上轮完成", new Date(r.time).toLocaleString(), true);
+      line(tr("chart"), tr("peak") + seconds(max), true);
+      line(tr("median"), seconds(r.median) + " / " + seconds(r.p90), true);
+      line(tr("lastTurn"), new Date(r.time).toLocaleString(locale), true);
     }
-    if (r.waiting) usageTip.append("长时间思考或生成时，日志也可能暂时没有新进展。");
+    if (r.waiting) usageTip.append(tr("delayNote"));
   }
   function showUsage(el) {
     const { tokens, parts = [], today, warning } = hints.get(el);
@@ -1361,9 +1364,9 @@
     if (hints.get(el).response) {
       responseDetails(hints.get(el).response, line);
     } else if (tokens == null) {
-      usageTip.textContent = today ? "今日用量暂不可用" : "暂无用量记录";
+      usageTip.textContent = today ? tr("noToday") : tr("noUsage");
     } else {
-      line(today ? "今日 Token" : "合计 Token", compact.format(tokens));
+      line(today ? tr("today") : tr("total"), compact.format(tokens));
       const groups = new Map();
       for (const part of parts) {
         if (!groups.has(part.provider))
@@ -1380,7 +1383,7 @@
           : "";
         line(provider + share, compact.format(group.tokens));
         for (const part of group.models.sort((a, b) => b.tokens - a.tokens))
-          line(part.model, compact.format(part.tokens), true);
+          line(part.model || tr("unknownModel"), compact.format(part.tokens), true);
       }
       if (warning) usageTip.append(warning);
     }
@@ -1414,14 +1417,14 @@
     if (el.textContent !== text) el.textContent = text;
     bindUsage(el, {
       tokens,
-      parts: parts ?? [{ provider: "Codex", model: model || "未知模型", tokens }],
+      parts: parts ?? [{ provider: "Codex", model: model || tr("unknownModel"), tokens }],
     });
   }
   const expanded = new Set();
   function closeButton(t) {
     return t.backgroundSession
-      ? button("dismiss", t.id, "close", icon("close"), "从导航中移除")
-      : button("close", t.id, "close", icon("close"), "关闭对话");
+      ? button("dismiss", t.id, "close", icon("close"), tr("dismiss"))
+      : button("close", t.id, "close", icon("close"), tr("close"));
   }
   function createRow(t) {
     const wrapper = document.createElement("div");
@@ -1460,15 +1463,16 @@
     return wrapper;
   }
   function updateRow(wrapper, t, project, workspace) {
+    const name = t.name || tr("newChat");
     if (t.taskParent) {
       wrapper.classList.toggle("selected", active === t);
       const entry = wrapper.entry;
       const chat = entry.firstElementChild;
-      const state = t.state === "read" ? "已结束" : label[t.state];
-      const tokens = t.tokens == null ? "暂无用量记录" : compact.format(t.tokens) + " Token";
-      const description = [t.name, state, tokens, "主对话 · " + t.taskParent].join(" · ");
+      const state = t.state === "read" ? tr("finished") : tr(label[t.state]);
+      const tokens = t.tokens == null ? tr("noUsage") : compact.format(t.tokens) + (zh ? " Token" : " tokens");
+      const description = [name, state, tokens, tr("parent") + " · " + (t.taskParent === true ? tr("parentMissing") : t.taskParent)].join(" · ");
       const cut = chat.querySelector(".cut");
-      if (cut.textContent !== t.name) cut.textContent = t.name;
+      if (cut.textContent !== name) cut.textContent = name;
       attribute(chat, "data-state", t.state);
       attribute(chat, "title", description);
       attribute(chat, "aria-label", description);
@@ -1486,7 +1490,7 @@
     toggle.hidden = !count;
     toggle.classList.toggle("open", open);
     attribute(toggle, "aria-expanded", open);
-    title(toggle, (open ? "收起" : "展开") + count + " 个子智能体");
+    title(toggle, tr(open ? "collapse" : "expand") + count + (zh ? " 个子智能体" : count === 1 ? " subagent" : " subagents"));
     const list = wrapper.lastElementChild;
     reconcile(
       list,
@@ -1500,20 +1504,20 @@
       },
       (row, i) => {
         const a = t.agents[i];
-        title(row, a.name);
+        title(row, a.name || tr("subagent") + (i + 1));
         row.querySelector("small").textContent =
           a.state === "closed"
-            ? "已关闭"
+            ? tr("closed")
             : a.state === "open"
-              ? "未关闭"
-              : "未知";
+              ? tr("open")
+              : tr("unknown");
         updateTokens(row, a);
       },
     );
     const chat = el.firstElementChild;
     reconcile(chat.firstElementChild, rowStates(t), (s) => s, status);
     const chatTitle = chat.querySelector(".cut");
-    if (chatTitle.textContent !== t.name) chatTitle.textContent = t.name;
+    if (chatTitle.textContent !== name) chatTitle.textContent = name;
     if (t.bot) {
       const label = chat.querySelector(".bot-label");
       if (label.textContent !== t.bot) label.textContent = t.bot;
@@ -1522,7 +1526,7 @@
     const source = t.bot || projectLabel(project);
     if (origin.textContent !== source) origin.textContent = source;
     const location = projectLabel(project) + " / " + (t.bot || workspace.name);
-    const description = [t.name, ...rowStates(t).map(s => label[s]), location].join(" · ");
+    const description = [name, ...rowStates(t).map(s => tr(label[s])), location].join(" · ");
     attribute(chat, "title", description);
     attribute(chat, "aria-label", description);
     bindResponse(chat, t);
@@ -1552,7 +1556,7 @@
     if (workspace)
       head.append(button("workspace", n.id, "name", icon("branch") + caption));
     if (!workspace) {
-      const recent = button("recent", n.id, "recent-button", icon("recent"), "最近关闭的对话");
+      const recent = button("recent", n.id, "recent-button", icon("recent"), tr("recent"));
       recent.setAttribute("aria-haspopup", "dialog");
       head.append(recent);
     }
@@ -1569,7 +1573,7 @@
           n.id,
           "grip",
           icon("grip"),
-          "按住拖动排序，或使用上下方向键",
+          tr("grip"),
         ),
       );
     el.append(head);
@@ -1598,7 +1602,7 @@
     const head = el.firstElementChild;
     updateTokens(head, n);
     const toggle = head.firstElementChild;
-    const action = (n.fold ? "展开" : "收起") + projectLabel(n);
+    const action = (n.fold ? tr("expand") : tr("collapse")) + projectLabel(n);
     attribute(toggle, "title", action);
     attribute(toggle, "aria-label", action);
     attribute(toggle, "aria-expanded", !n.fold);
@@ -1635,8 +1639,10 @@
     const open = showAll.has(n.id);
     if (hidden) {
       const more = el.moreButton ??= button("more", n.id, "more", "");
-      const unit = workspace ? "对话" : "工作区";
-      const text = open ? "⌃ 收起更多" + unit : "⌄ 展开其余 " + hidden + " 个" + unit;
+      const unit = zh ? (workspace ? "对话" : "工作区") : (workspace ? "chat" : "workspace");
+      const text = zh
+        ? (open ? "⌃ 收起更多" + unit : "⌄ 展开其余 " + hidden + " 个" + unit)
+        : (open ? "⌃ Show less" : "⌄ Show " + hidden + " more " + unit + (hidden === 1 ? "" : "s"));
       if (more.textContent !== text) more.textContent = text;
       attribute(more, "aria-expanded", open);
       if (!more.parentNode) el.append(more);
@@ -1735,15 +1741,15 @@
       const workspace = p === bots
         ? { key: r.workspace, name: r.bot }
         : p.items.find(w => w.key === r.workspace);
-      item.querySelector("b").textContent = r.name;
+      item.querySelector("b").textContent = r.unnamed ? tr("newChat") : r.name;
       item.querySelector("small").textContent = workspace.name;
-      item.title = "点击恢复对话";
+      item.title = tr("restore");
       const date = new Date(r.closedAt), time = item.querySelector("time");
       time.dateTime = date.toISOString();
-      time.title = date.toLocaleString("zh-CN");
+      time.title = date.toLocaleString(locale);
       const today = date.toDateString() === new Date().toDateString();
       time.textContent = (today ? "" : (date.getMonth()+1) + "/" + date.getDate() + " ") +
-        date.toLocaleTimeString("zh-CN", {hour:"2-digit", minute:"2-digit",hour12:false});
+        date.toLocaleTimeString(locale, {hour:"2-digit", minute:"2-digit",hour12:false});
       item.onclick = () => action("restore", p, workspace, r);
     });
   }
@@ -1759,7 +1765,7 @@
     busy = true;
     const restoring = op === "restore";
     if (restoring) {
-      $("#recent-message").textContent = "正在恢复对话…";
+      $("#recent-message").textContent = tr("restoring");
       for (const item of recentList.children) item.disabled = true;
     }
     alertUser("");
@@ -1771,7 +1777,7 @@
         tab: t?.key ?? null,
         ...(restoring ? { session: t.session } : {}),
       });
-      if (!r.ok) throw Error(r.error);
+      if (!r.ok) throw Error(message(r.error));
       if (r.closedSession)
         closing.push({ project: p, rowId: keyOf(t), session: r.closedSession });
       if (restoring) {
@@ -1978,49 +1984,49 @@
   const liveStats = new Map();
   let progressTimer, currentResponse, networkSample;
   function networkText(sample) {
-    return sample?.error ?? (sample?.ms == null ? "探测中" : sample.ms + " ms");
+    return message(sample?.error) ?? (sample?.ms == null ? tr("probing") : sample.ms + " ms");
   }
 
   function rowSummary(t, now, sample, probeEnabled = true) {
     const r = t.response;
     const fallback = {
-      read: "已读", new: "完成未读", wait: "待确认", fail: "未完成",
-      monitoring: "后台运行", run: "工作中", idle: "空闲",
+      read: tr("read"), new: tr("newReply"), wait: tr("confirm"), fail: tr("unfinished"),
+      monitoring: tr("background"), run: tr("working"), idle: tr("idle"),
     };
     let state = fallback[t.state];
     let tone = { new: "done", wait: "warn", fail: "critical",
       monitoring: "done", run: "working" }[t.state] || "";
     let detail = "", level = "";
     if (t.activeTasks) {
-      state = "子任务运行中（" + t.activeTasks + "）";
-      if (t.unread) detail = "未读";
+      state = zh ? "子任务运行中（" + t.activeTasks + "）" : "Subtasks running (" + t.activeTasks + ")";
+      if (t.unread) detail = tr("unread");
     } else if (t.state === "wait" && t.stateStartedAt > 0 && t.stateStartedAt <= now) {
       const elapsed = Math.floor((now - t.stateStartedAt) / 1000);
-      detail = elapsed < 60 ? elapsed + "s" : Math.floor(elapsed / 60) + " 分钟";
+      detail = elapsed < 60 ? elapsed + "s" : Math.floor(elapsed / 60) + tr("minutes");
     } else if (t.state === "run" && r && !r.hint) {
-      state = r.status;
-      if (r.status === "刚重试") {
+      state = tr(r.status);
+      if (r.status === "retrying") {
         tone = "critical";
-        if (r.attempt) state = "重试 " + r.attempt;
+        if (r.attempt) state = tr("retry") + r.attempt;
       } else if (r.waiting) {
         const elapsed = Math.max(0, Math.floor((now - r.waiting) / 1000));
         if (elapsed >= 10) tone = "warn";
-        if (elapsed >= 30) state = "疑似卡住";
-        else if (elapsed >= 10) state = "响应较慢";
+        if (elapsed >= 30) state = tr("stalled");
+        else if (elapsed >= 10) state = tr("slow");
         if (probeEnabled && r.probeSince) state += " " + elapsed + "s";
-        else if (state === "等待中" || tone === "warn") detail = elapsed + "s";
+        else if (r.status === "waiting" || tone === "warn") detail = elapsed + "s";
       }
       if (probeEnabled && r.probeSince) {
-        detail = sample?.ms != null ? "网络 " + sample.ms + "ms" : networkText(sample);
+        detail = sample?.ms != null ? tr("network") + sample.ms + "ms" : networkText(sample);
         level = sample?.error ? "critical" : sample?.ms >= 1500 ? "warn" : "";
-      } else if (state === "已输出" && r.speed) {
+      } else if (r.status === "output" && tone !== "warn" && r.speed) {
         detail = r.speed + " tok/s";
       }
     } else if (["new", "monitoring"].includes(t.state) && r?.ms != null) {
-      detail = "首响应 " + seconds(r.ms);
+      detail = tr("first") + seconds(r.ms);
       if (r.ms >= 5000) level = "warn";
     } else if (t.state === "fail" && r?.retries) {
-      detail = "30分重试 " + r.retries;
+      detail = tr("retries") + r.retries;
     }
     return { state, tone, detail, level };
   }
@@ -2036,7 +2042,7 @@
     paint(stats.lastElementChild, detail, level);
   }
   function bindResponse(chat, t) {
-    const data = { response: t.response ?? { hint: label[t.state] } };
+    const data = { response: t.response ?? { hint: tr(label[t.state]) } };
     for (const el of chat.querySelectorAll(".response-stat, .signals"))
       bindUsage(el, data);
     const name = chat.querySelector(".chat-title");
@@ -2069,10 +2075,10 @@
     try {
       sample = await request("network");
     } catch {
-      sample = { error: "探测不可用" };
+      sample = { error: tr("noProbe") };
     }
     if (currentResponse !== r || overview.hidden || document.hidden) return;
-    networkSample = sample ?? { error: "探测不可用" };
+    networkSample = sample ?? { error: tr("noProbe") };
     tick();
     if (anchor && hints.get(anchor)?.response?.probeSince) showUsage(anchor);
   }
@@ -2087,33 +2093,33 @@
     metric(
       "cpu",
       d.cpu == null ? null : d.cpu + "%",
-      d.model ? d.model + " · " + d.cores + " 核" : "CPU 暂不可用",
+      d.model ? d.model + " · " + d.cores + tr("cores") : tr("noCPU"),
       d.cpu >= 95 ? "critical" : d.cpu >= 80 ? "warn" : "",
     );
     const mem = d.mem,
       disk = d.disk;
     const gb = (n) => (n / 1e9).toFixed(1) + " GB";
     const gib = (n) => (n / 2 ** 30).toFixed(1) + " GiB";
-    const pressure = { 1: "正常", 2: "偏高", 4: "严重" }[d.pressure] ?? "未知";
+    const pressure = { 1: tr("normal"), 2: tr("high"), 4: tr("critical") }[d.pressure] ?? tr("unknown");
     metric(
       "memory",
       mem ? Math.round((100 * mem.used) / mem.total) + "%" : null,
       mem
-        ? "已用约 " +
+        ? tr("used") +
             gib(mem.used) +
             " / " +
             gib(mem.total) +
-            " · 压力" +
+            tr("pressure") +
             pressure +
             " · Swap " +
-            (d.swap ?? "未知")
-        : "内存暂不可用",
+            (d.swap ?? tr("unknown"))
+        : tr("noMemory"),
       { 2: "warn", 4: "critical" }[d.pressure],
     );
     metric(
       "heat",
-      ["正常", "偏热", "高温", "过热"][d.heat],
-      "macOS 系统热状态",
+      [tr("normal"), tr("warm"), tr("hot"), tr("overheated")][d.heat],
+      tr("thermal"),
       ["", "warn", "warn", "critical"][d.heat],
     );
     const free = disk ? disk.free / disk.total : 1;
@@ -2125,21 +2131,21 @@
           : Math.floor(disk.free / 1e9) + " GB"
         : null,
       disk
-        ? "启动盘可用 " +
+        ? tr("diskFree") +
             gb(disk.free) +
-            " · 已用 " +
+            tr("diskUsed") +
             gb(disk.total - disk.free) +
             " / " +
             gb(disk.total) +
-            "（" +
+            " (" +
             Math.round(100 * (1 - free)) +
-            "%）"
-        : "磁盘暂不可用",
+            "%)"
+        : tr("noDisk"),
       free < 0.05 ? "critical" : free < 0.1 ? "warn" : "",
     );
     const u = d.usage;
     const partial = u?.missing
-      ? " · " + u.missing + " 处用量读取失败，数据可能不完整"
+      ? " · " + (zh ? u.missing + " 处用量读取失败，数据可能不完整" : "Usage may be incomplete")
       : "";
     metric(
       "today",
@@ -2150,7 +2156,7 @@
     metric(
       "speed",
       u?.speed != null ? u.speed + " tok/s" : null,
-      "最近 30 秒 Codex 关联线程的平均输出速度" + partial,
+      tr("speedHint") + partial,
       partial ? "warn" : "",
     );
   }
@@ -2163,7 +2169,7 @@
       overview.removeAttribute("title");
     } catch (e) {
       showOverview({});
-      overview.title = "概览读取失败：" + e.message;
+      overview.title = tr("overviewError") + e.message;
     } finally {
       sampling = false;
     }
@@ -2174,7 +2180,7 @@
     tick();
     overviewToggle.classList.toggle("open", !hidden);
     attribute(overviewToggle, "aria-expanded", !hidden);
-    title(overviewToggle, hidden ? "展开本机概览" : "收起本机概览");
+    title(overviewToggle, tr(hidden ? "expand" : "collapse") + tr("overview"));
   }
   overviewToggle.onclick = async () => {
     setOverview(!overview.hidden);
@@ -2185,19 +2191,24 @@
         value: overview.hidden,
       });
     } catch (e) {
-      alertUser("概览偏好保存失败 " + e.message);
+      alertUser(tr("saveError") + e.message);
     }
   };
   async function init() {
+    let hidden = false, loadError;
     try {
-      setOverview(
-        (await orca.host.call("storage.get", { key: "overviewHidden" }))
-          .value === true,
-      );
+      hidden = (await orca.host.call("storage.get", { key: "overviewHidden" })).value === true;
     } catch (e) {
-      setOverview(false);
-      alertUser("概览偏好读取失败 " + e.message);
+      loadError = e;
     }
+    // Before Orca's first reply the frame may still report the browser language.
+    if (orca.locale !== initialLocale) ({ zh, tr, message, locale } = railStrings(orca.locale));
+    document.documentElement.lang = locale;
+    tree.dataset.empty = tr("empty");
+    for (const el of document.querySelectorAll("[data-text]")) el.textContent = tr(el.dataset.text);
+    for (const el of document.querySelectorAll("[data-label]")) el.setAttribute("aria-label", tr(el.dataset.label));
+    setOverview(hidden);
+    if (loadError) alertUser(tr("preferenceError") + loadError.message);
     orca.plugin.on("layoutChanged", receiveLayout);
     orca.plugin.on("botsChanged", scheduleRefresh);
     orca.plugin.on("revealChat", (target) => {

@@ -238,7 +238,7 @@ export function makeReader(call, {
         const row = {
           key: t.id,
           sessionId: t.sessionId,
-          name: t.title || a?.conversationName || "新对话",
+          name: t.title || a?.conversationName || "",
           active: !!(w.isActive && s?.activeTabId === t.id),
           state,
           stateStartedAt: [
@@ -253,7 +253,7 @@ export function makeReader(call, {
         };
         // Keep response timing tied to the main turn, even while workers continue.
         const count = tasks?.counts.get(t.sessionId);
-        if (parent) row.taskParent = titles.get(parent) || "主对话名称不可用";
+        if (parent) row.taskParent = titles.get(parent) || true;
         else if (count && (state === "new" || state === "read")) {
           row.state = "run";
           row.activeTasks = count;
@@ -488,7 +488,7 @@ export function register(orca, call, load, loadTasks) {
     } else {
       target = nextTarget(rows, index);
     }
-    if (!target) return back ? "没有可返回的对话" : "没有可切换的对话";
+    if (!target) return back ? "No previous chat" : "No eligible chat";
     const { project, workspace } = target;
     const result = await action({ op: "select", project, workspace, tab: target.tab }, snapshot, stopped);
     reason = stopped();
@@ -506,7 +506,7 @@ export function register(orca, call, load, loadTasks) {
       // Navigation already succeeded. Rejecting would run Orca's history action.
       orca.log("侧栏定位通知失败 " + (error.code || error.name));
     }
-    return "已切换对话";
+    return "Chat switched";
   }
   const enqueue = serial(navigate);
   function shortcut(back) {
@@ -516,17 +516,17 @@ export function register(orca, call, load, loadTasks) {
       const budget = 1700;
       const deadline = performance.now() + budget;
       let reason, timer;
-      const stopped = () => reason ?? (performance.now() >= deadline ? "对话切换超时" : null);
+      const stopped = () => reason ?? (performance.now() >= deadline ? "Navigation timed out" : null);
       const { promise, resolve } = Promise.withResolvers();
       function stop(message) {
         reason = message;
         resolve(message);
       }
-      const cancel = () => stop("已取消切换");
-      if (signal?.aborted) return "已取消切换";
+      const cancel = () => stop("Navigation canceled");
+      if (signal?.aborted) return "Navigation canceled";
       signal?.addEventListener("abort", cancel, { once: true });
       try {
-        timer = setTimeout(() => stop("对话切换超时"), budget);
+        timer = setTimeout(() => stop("Navigation timed out"), budget);
         return await Promise.race([enqueue(back, stopped), promise]);
       } finally {
         clearTimeout(timer);

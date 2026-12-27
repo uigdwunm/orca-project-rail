@@ -82,9 +82,9 @@ test("仅当前对话达到等待阈值才触发，重试保留，工具、恢�
   assert.equal((await snapshot(10001)).probeSince, start);
   retries = [{ time: start + 14000, id: "a", attempt: 1 }];
   const retry = await snapshot(15000);
-  assert.equal(retry.status, "刚重试");
+  assert.equal(retry.status, "retrying");
   assert.equal(retry.probeSince, start);
-  tools.set("tool", "执行命令");
+  tools.set("tool", "command");
   assert.equal((await snapshot(20000)).probeSince, undefined);
   tools.clear();
   progress = start + 24000;

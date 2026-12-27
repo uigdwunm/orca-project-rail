@@ -74,7 +74,8 @@ export function recentHistory(storage, warn = () => {}) {
             project: p.key,
             workspace: w.key,
             session,
-            name: t.name,
+            name: t.name || "New chat",
+            ...(!t.name && { unnamed: true }),
           });
         }
       }

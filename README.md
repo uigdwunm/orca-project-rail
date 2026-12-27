@@ -1,135 +1,107 @@
-# Project Rail · 项目导航
+# Project Rail for Orca
 
-同时跑着好几个项目，哪个对话在等你确认？Project Rail 把项目、工作区和 Bot 对话放进 Orca 右侧栏。按 **⌘ ⌥ →** 优先跳到等你回答的对话，再看已完成的未读回复。按 **⌘ ⌥ ←** 回到刚才的对话。
+English · [简体中文](README.zh-CN.md)
 
-- **跟进并行任务** · 查看运行状态、子智能体进度和每条对话的 Token 用量。
-- **找回关掉的标签** · 点击项目旁的时钟箭头，恢复插件记录的最近 30 条对话。
-- **查看本机负载** · 展开顶部概览，查看 CPU、内存、磁盘和今日 Token 用量。
+See which agent needs your input without opening every project. Project Rail puts your projects, workspaces, and bot chats in Orca’s right sidebar. Press **⌘ ⌥ →** to jump to a chat that needs attention and **⌘ ⌥ ←** to go back.
 
-## 从 GitHub 试用
+- **Follow parallel work.** See unread replies, running tasks, and subagent activity across workspaces.
+- **Recover a tab.** Use the clock beside a project to reopen one of its 30 most recently closed chats.
+- **Check usage.** See token totals by chat, workspace, and project. Expand the overview for system load and today's usage.
 
-适用于 macOS 上安装在 `/Applications/Orca.app` 的 Orca 1.4.316 及以上版本。免构建，无第三方依赖。当前为预览版，依赖 Orca 内部接口。
+## Install the preview
+
+Requires macOS and Orca 1.4.316 or later installed at `/Applications/Orca.app`. No build step or third-party dependencies. This preview uses internal Orca interfaces that may change.
 
 ```sh
 orca plugin install uigdwunm/orca-project-rail --json
 ```
 
-核对发布者、源码和权限后，如信任该版本，执行 Orca 返回的审批命令。在右侧栏选择「项目导航」。默认会替换工作区前进和后退快捷键，可在插件设置中关闭替换。
+Review the publisher, source, and permissions. If you trust the release, run the approval command Orca provides. Open **Project Rail** in the right sidebar. You can disable the workspace history command replacements in plugin settings.
 
-**授权前请了解**　插件以当前用户身份运行，可读取本机 Orca 会话信息、Codex 和 DSH 日志，并在插件私有存储中保留最近关闭的对话标题。响应卡顿时可能连接 `chatgpt.com:443` 检查 TLS 握手，不发送对话内容。详见下方数据说明。
+The sidebar uses Simplified Chinese when Orca’s UI language is Chinese and English otherwise. Reload the panel if a language change hasn't taken effect. The plugin name and command titles are in English. Project and chat names stay as written.
 
-## 本地开发
+**Access and privacy.** The Node.js worker runs with your user account's permissions. It reads local session information and Codex and DSH logs. Recently closed chat titles are stored locally. When the current response appears stalled, the plugin may test a TLS connection to `chatgpt.com:443`. See [Local data and network access](#local-data-and-network-access) before approving.
 
-在 Orca 右侧栏选择「项目导航」，或执行 `orca plugin open local.project-rail --panel rail`。工作树含技能符号链接时，Orca 会拒绝直接加载仓库根目录。首次加载和每次修改源码后，执行以下命令同步运行文件。首次加载按 Orca 返回的权限和审批命令确认，之后运行目录的改动会自动重载。卸载用 `orca plugin dev unload .orca/dev --json`。
+## Navigate chats
+
+| Default shortcut | Action |
+| --- | --- |
+| ⌘ ⌥ → | Skip the current chat. Prioritize chats awaiting input, then unread replies, then working chats. |
+| ⌘ ⌥ ← | Go back up to 20 visits, skipping tabs that have closed. |
+
+The shortcuts replace Orca’s workspace history commands, including menu actions. Custom key bindings follow Orca settings. Chats in folded groups and discovered bot chats participate. Within each priority, the oldest state comes first. Missing times sort last. Ties follow sidebar order, wrapping from the current row. Unresolved chats can be selected again. With no candidate, the selection stays put.
+
+The rail reveals the target and temporarily expands its ancestors. Normal refreshes preserve your scroll position. Back history lives in worker memory and resets on reload. Manual switches between samples or while the panel is hidden can be missed.
+
+After cancellation or 1.7 seconds including queue time, the plugin stops issuing new navigation requests. Requests already sent to Orca can still complete. Orca may run its original command if the plugin fails or takes over two seconds.
+
+### Organize the sidebar
+
+- Click a workspace name to switch to it. Use the arrow to fold a group. Drag the six-dot handle or focus it and press ↑ or ↓ to reorder projects or workspaces. Hidden items keep their positions.
+- Each project initially shows three workspaces, and each workspace shows three chats. The current workspace, selected chat, running tasks, errors, unread replies, and chats awaiting input stay visible even beyond that limit. Use **Show more** to reveal the rest. Manual folds still apply.
+- Chats sort by recent Orca activity, so a reply can move a chat up. Active and attention-worthy rows stick to the top or bottom as you scroll. Each edge shows at most three rows within one third of the viewport. Hover for the full title and location.
+- Expand a chat to see subagents, their token counts, and whether they have closed. An open subagent may be idle.
+- Click a chat to activate its native tab. Use × or right-click **Close chat** to request closure. Orca’s confirmation still applies. Create new projects, workspaces, and chats through Orca.
+
+Remote projects show their host name, initially the host ID until the background lookup finishes. Names are cached for a minute. Duplicate names include the ID. The rail only sees workspaces and native chats available through the local runtime. Terminals and archived history are excluded. Remote session metrics may be unavailable. System load always describes the local Mac.
+
+### Layout and recovery
+
+Manual order and folds sync across panels sharing a worker. New chats, shortcut navigation, and restoration can temporarily expand groups in the current panel. Manual changes override those temporary reveals. Reloading clears temporary reveals, expanded lists, and subagent expansion.
+
+A partial workspace list preserves missing items. If storage reads are slow, you can use the default layout immediately. When the saved layout arrives, the worker reapplies valid changes. Persistent storage errors produce a warning and automatic retries. Quitting before a save succeeds can lose unsaved changes.
+
+The first upgrade migrates `layout` to `layoutV2` and retains the old key for rollback. A newer or unreadable layout is preserved. In that case changes last only for the current session.
+
+### Recently closed chats
+
+Click the clock in a project header and choose a chat to restore it in its original workspace. Press Escape, click ×, or click outside the dialog to dismiss it. Bots share a separate list of 30 recent chats. Reduced-motion settings suppress the closing animation.
+
+The rail compares valid snapshots while visible. Missing tab data or a failed bot lookup delays closure detection for that workspace. A failed save still allows in-memory tracking. Reopening a chat removes it from history. Entries for unavailable workspaces stay hidden. Closures before tracking began or between observations may be missed.
+
+### Bots
+
+Bot workspaces are grouped under **Bots**. The first successful lookup establishes a baseline. New background conversations can appear without an open tab. Home, closed chats, and internal workers are excluded from background discovery. Events and the visible panel’s five-second poll drive discovery, with at most three bot requests running at once.
+
+A shortcut uses already discovered rows without waiting for discovery. A new chat may take a refresh to appear. Live state takes precedence over recent events. After five minutes without confirmation, a background working or waiting state falls back to unread. After opening a bot chat, the plugin tries to restore the sidebar.
+
+**Remove from rail** dismisses a background row without stopping the task. You can restore it from history. If the chat has since opened as a native tab, the dismissal is canceled.
+
+## Usage and response details
+
+Expand the overview to see CPU, memory pressure, thermal state, and free startup disk space. System metrics update about every 15 seconds. CPU needs two samples and changes color at 80% and 95%. Free disk space changes color below 10% and 5%. Thermal state comes from macOS, not a temperature sensor.
+
+**Tokens today** counts local Codex and DSH usage since local midnight. **Speed** is Codex output over the last 30 seconds divided by 30. Both refresh about every five seconds while the overview is visible. New Codex threads use database totals for today. Older threads use log deltas from midnight. Recent output uses incremental log reads. These numbers are estimates and may lag.
+
+Hover over totals for a breakdown by provider and model. Project totals include listed workspaces. Threads count once per workspace, including attributable subagents and closed chats while their source records remain available. Model changes use the last known model per thread. Deleting records or correcting source data may lower totals. Missing data appears as a dash. Failed reads retain known totals and show a warning until recovery.
+
+For linked local Codex chats, the rail shows tool activity, recent output, response timing, and retries. TTFT means time to first token. Hover to inspect the last ten response times, median, P90, and retries over 30 minutes. Orange bars indicate at least five seconds. A retry within 15 seconds can show a retry number. The latest output or reasoning activity stays visible for up to ten seconds.
+
+After 10 seconds without observed progress the row shows **Slow response**, then **Possibly stuck** at 30 seconds. Long reasoning or generation can cause gaps in logs. Tool execution, approval waits, and background monitoring pause these alerts. A completed reply can remain unread while background work runs. Independent dispatched tasks stay in their own workspaces and are excluded from forward navigation.
+
+## Local data and network access
+
+- The worker uses Orca’s bundled RuntimeClient for workspace and tab snapshots, status, and tab actions. It sorts using native activity timestamps without extra message lookups. Visible panels merge events over 120 ms and poll roughly every five seconds.
+- It uses macOS SQLite in read-only mode for Orca’s `agent-session-domain.db` and `orchestration.db`, and Codex’s `~/.codex/state_5.sqlite` and `logs_2.sqlite`. It reads local JSONL logs and compressed DSH v3/v4 session logs under `~/.dsh/sessions`. DSH scans normally run at most once per 30 seconds. Response sampling starts with up to 2 MiB per thread and then reads appended bytes.
+- Private plugin storage holds overview visibility, layout, recent chat identifiers, full titles and closure times, and known and pending bot chat IDs. Usage totals stay in memory. Legacy `tokenUsage` and `tokenError` keys are left untouched.
+- With the overview visible, a linked local Codex chat using the OpenAI or custom provider can trigger a DNS lookup and TLS handshake to `chatgpt.com:443` after at least ten seconds without progress. Only the current chat qualifies. Probes are at least ten seconds apart and time out after four seconds. The probe sends no HTTP request, credentials, or chat content. A custom endpoint or proxy may use a different route. The plugin makes no other direct external requests.
+
+## Local development
+
+Orca may reject a repository root containing skill symlinks. Copy the runtime files to a clean development directory after each change.
 
 ```sh
-mkdir -p .orca/dev/panel
-cp orca-plugin.json worker.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
-cp panel/index.html panel/layout-sync.js .orca/dev/panel/
+mkdir -p .orca/dev/panel .orca/dev/media
+cp orca-plugin.json icon.png worker.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
+cp panel/index.html panel/i18n.js panel/layout-sync.js .orca/dev/panel/
+cp media/*.png .orca/dev/media/
 orca plugin dev load .orca/dev --json
 ```
 
-修改布局时，用独立插件 ID 和开发目录做实机验证，避免覆盖日常偏好。用 `node --test layout.test.mjs layout-storage.test.mjs` 验证模拟面板、Worker 与隔离存储的交互。
+Review the approval request on first load or after command changes. Open the panel with `orca plugin open local.project-rail --panel rail`. Remove the development folder with `orca plugin dev unload .orca/dev --json`.
 
-### 对话快捷键
+Run `node --test` for the isolated suite and `orca plugin check . --json` for manifest validation. Verify HTML rendering in Orca. Use a separate plugin ID and folder for layout tests to protect everyday preferences.
 
-- `⌘ ⌥ →` 每次跳过当前对话，依次优先选择等待回答或确认、完成未读、工作中的对话。包含 Bots 和折叠项。同级按进入该状态的时间从早到晚排列，时间缺失的排在同级末尾，同时间按侧栏顺序从当前位置向后循环查找。未处理的对话可以立即再次选中。没有候选时保持不动。后台监控仅在回复未读时参与。
-- `⌘ ⌥ ←` 返回上一个访问过的对话。连续按可回退最多 20 步，跳过已关闭的标签。历史仅保存在插件进程内，重载后清空。原生标签的手动切换仅在插件采样到时记录，面板隐藏时可能漏记。
-- 两个快捷键成功切换后，打开的项目导航会高亮目标对话，展开所属项目和工作区，并把项目开头滚到概览下方。项目过长时优先显示选中行，列表末尾滚动到可用边界。普通刷新不会重复定位。
-- 插件接管 Orca 的工作区历史前进和后退命令，包括菜单及快捷键。以上为 macOS 默认按键，自定义后以 Orca 设置为准。可在插件设置中关闭替换，恢复原有工作区导航。快捷键从收到命令起计时，包含排队时间。收到取消信号或达到 1.7 秒时，插件停止发起后续切换，已发送给 Orca 的请求无法撤回。面板和快捷键按同一套原生活动时间规则排列对话，排序无需额外查询消息。主机名称和统计数据在导航队列外加载。如果插件命令报错或未在 2 秒内返回，Orca 会执行原有操作。
+## License
 
-### 远程主机
-
-远程项目名旁显示 Orca 中的主机名称，本机项目不加标记。插件在有远程项目时通过本机 `orca host list --json` 读取名称，缓存一分钟。首次加载时先显示主机 ID，后台查询完成后随下一次刷新显示名称。重名时追加主机 ID，读取失败时沿用缓存或显示 ID。悬停项目名可查看完整名称。
-
-导航只覆盖本机 Orca 接口返回的项目、工作区和标签。独立配对的服务器可能未包含在列表中。概览反映本机负载，远程对话的 Token、子智能体用量和响应统计可能缺失。
-
-### 列表操作
-
-- 展开列表中，除已读和独立子任务外的对话滚出视野时会按原顺序贴在概览下方或面板底部，点击可切换。当前选中的对话即使已读或属于独立子任务也会贴边，在贴边区内滚动时保持可见。切换选中项后按普通规则处理。滚回原位或收起分组后解除贴边。贴边行沿用列表的主题底色、绿色条和选中样式。行高 52px，第一行显示状态图标、标题和贴边方向，第二行左侧显示项目名或 Bot 名，右侧沿用列表的状态、耗时或速度和累计 Token。悬停可查看完整归属。上下各最多显示三行，且不超过可用高度的三分之一，超出时可在贴边区内滚动。
-
-
-- 项目卡片和工作区分别记忆折叠。拖动标题右侧的六点手柄排序，也可以聚焦手柄按上下键。项目初始按添加时间排列。已有工作区缺少可靠创建时间，首次使用 Orca 返回顺序，之后按发现顺序追加。工作区列表被截断或部分主机未返回时，仍可调整可见项，暂时缺失的工作区保留原位置和折叠状态。列表恢复后，只有完整列表中已移除的工作区才会清除布局记录。
-- 每个项目默认显示 3 个工作区，每个工作区默认显示 3 个对话。当前工作区、选中对话、运行中（含后台监控）、等待确认、异常、未读对话及其工作区始终保留，可超过 3 个。其余按原顺序补足。点击底部按钮展开或收起更多，刷新保留选择，重新加载面板后恢复默认。手动折叠整个分组仍生效。排序只调整可见项，隐藏项保留原位。
-- 点击工作区名称切换，点击箭头折叠。工作区以浅色横栏分组，左侧细线连接组内对话。已读行高 36px，标题淡化。普通对话以主题卡片色为底，有状态时混入少量绿色并显示绿色条，选中时混入蓝色、加粗标题并隐藏绿色条。双行对话高 52px，第二行右侧显示状态和累计 Token。速度或等待时长紧跟状态文字，无对应信息时不留空位。标题和累计 Token 分别对齐，贴边标题与列表同字号，悬停查看完整标题。绿色圈勾表示完成未读，已读不显示图标。收起时按状态去重，略去已读和空闲。
-- 有子智能体的对话默认收起。点击对话左侧箭头可查看各级子智能体的名称、关闭状态和各自用量。未关闭不代表仍在运行。父对话始终显示合计，刷新保留展开状态，重新加载面板后恢复收起。
-- 点击对话激活原生标签。悬停点 × 或右键选择「关闭对话」直接请求 Orca 关闭标签。保留 Orca 原生确认，取消时静默返回，不删除历史或强制关闭。
-- 新增项目、工作区和对话请使用 Orca 原生入口。
-
-### 布局保存与恢复
-
-共享同一个 Worker 的面板会同步手动排序和项目、工作区、Bots 的手动折叠。快捷键定位、新对话和恢复最近关闭的对话会临时展开所在分组。临时展开仅在当前面板生效，切换项目后仍保留，重载面板后清除。手动操作同一分组会取代临时展开。滚动位置、展开更多和子智能体展开各面板独立。
-
-布局读取缓慢或失败时，可按默认顺序浏览、使用快捷键和调整布局。读取恢复后，插件会在原布局上重新应用仍有效的操作。连续读写失败时，面板提示修改尚未保存，后台自动重试，恢复后提示随刷新清除。强制退出可能丢失尚未写入的修改。
-
-首次升级会把旧偏好 `layout` 迁移到 `layoutV2`，保留旧键。回退旧版只能读取升级前的偏好。再次升级时优先使用已有的新版布局。若新版数据整体损坏或版本过高，插件会保留原件并提示，优先使用可读取的旧偏好，本次修改不会保存。
-
-## 最近关闭的对话
-
-点击项目标题行的时钟箭头，在侧栏居中的列表中查看本项目最近关闭的 30 条对话。标题完整显示并自动换行，下方列出工作区或机器人名称及关闭时间。点击标题恢复原会话并切换到原工作区。按 Esc、点 × 或点遮罩关闭列表。Bots 标题旁的同款按钮汇总所有机器人最近关闭的 30 条对话，每条标注机器人名称。
-
-在面板内关闭对话后，检测到对应会话进入最近关闭列表时，对话行收起，所属项目或 Bots 的历史按钮短暂高亮并显示 +1。启用系统减少动态效果时省略收起和缩放动画。
-
-历史记录在后台读取和合并保存，不占用导航队列。读取完成前先显示本次检测到的关闭记录，随后在刷新时合并旧记录、去重并排除已重新打开的会话。连续读写失败时显示提示并自动重试。若插件在读取恢复或写入成功前退出，本次变更可能丢失。
-
-插件按工作区比较本次和上次有效的标签快照，按发现关闭的时间倒序排列。缺少标签快照或 Bot 后台查询失败时，暂缓判断该工作区的关闭事件，其他工作区照常记录。仅 Bot 已知和待查看会话列表保存失败时，仍按有效快照记录关闭和移除操作，后台继续重试保存。空标签列表属于有效快照，缺失快照不等于空列表。通过项目导航或原生标签栏关闭都可以记录，重新打开后移出列表。只记录插件观察到的变动，无法追溯启用前的关闭记录。面板隐藏时停止采样，同一轮发现多条关闭时无法区分先后。原工作区不可见时不显示对应记录。插件私有存储保存项目、工作区和会话标识、Orca 返回的完整对话标题及检测时间。
-
-## Bots
-
-概览下方平铺显示 Orca 标记为 Bot 所属工作区中当前打开的原生对话，包括 Bot 主工作区。每行标注 Bot 名称，跨工作区按最近活动时间倒序排列。对应工作区不再列入普通项目。点击切换、关闭和展开子智能体与项目对话一致。
-
-插件首次读取每个 Bot 的对话列表时记住已有会话。从此以后，新创建且没有标签页的 Bot 对话也会出现在 Bots 分组。插件通过状态事件和 bots.chats 发现后台对话，排除 Home、已关闭对话和内部 Worker。面板可见时复用约 5 秒一次的刷新，恢复显示时立即补查。状态事件只触发对应 Bot 的查询。已知 Bot 归属缓存 60 秒。暂时查不到归属时，多个 Bot 在 4.5 秒内共用同一次成功返回的归属列表，后续轮询再查。后台最多同时查询 3 个 Bot，同一个 Bot 查询未结束时跳过重复请求。结果变化时通知面板，查询失败保留已有结果，下一轮再试。插件只为这项功能保存已知和待查看的会话 ID，写入在后台合并并自动重试。
-
-快捷键选择目标时直接使用原生标签和已发现的后台对话，不等待 Bot 列表或存储。首次加载、查询缓慢或面板隐藏期间，尚未发现的新后台对话可能暂时不参与跳转。实际打开 Bot 对话仍需 Orca 确认，未缓存归属时会查询对应 Bot。
-
-后台对话优先采用实时智能体状态。没有实时状态时，插件使用最近收到的状态事件。先于对话记录到达的事件在内存中保留 1 分钟；已匹配的等待和运行事件在 5 分钟内没有更新且无实时状态时，回退为完成未读。收到完成或失败事件时立即更新。
-
-点击后台行会打开原生标签页，之后跟随原生已读和关闭状态。对后台行选择「从导航中移除」只会隐藏该行，运行中的任务会继续执行，可从最近关闭列表恢复。如果对话已在其他窗口打开，插件会取消移除并刷新列表，保留原生标签。
-
-通过快捷键、点击列表或从最近关闭记录打开 Bot 对话时，插件会在确认目标对话激活后尝试重新显示「项目导航」。如果侧栏恢复失败，对话仍按切换成功处理，插件日志会记录失败步骤及可用的错误码。
-
-Bots 随列表滚动，折叠后保留状态摘要和用量，记住折叠偏好。合计统计列表中的 Bot 对话及其关联线程，同一线程只计一次。没有打开的 Bot 对话且没有可恢复记录时自动隐藏。
-
-## 顶部概览
-
-点击概览栏右侧箭头折叠或展开，偏好保存在本机。仅在面板可见且概览展开时采样，悬停可查看明细。系统指标约每 15 秒更新一次，今日 Token 和生成速度仍约每 5 秒刷新。CPU 取相邻两次采样之间的全机平均值，首次采样显示「—」，达到 80% 时显示橙色，达到 95% 时显示红色。内存按匿名页、有线页和压缩页扣除可清除页估算，颜色反映系统内存压力。热状态来自 macOS 的 ProcessInfo，不显示传感器温度。磁盘显示启动盘数据卷可用空间，剩余不足 10% 或 5% 时分别提示。
-
-今日 Token 按本机时间从午夜起统计 Orca 关联的本地 Codex 和 DSH 用量（含可追溯的子智能体）。生成速度仍只计算 Codex，为最近 30 秒合计输出 Token 除以 30，按用量事件更新，可能短暂跳动。今天创建的 Codex 线程直接使用数据库累计值，仅近期活跃时读取日志计算生成速度。跨日线程或缺少有效创建时间、累计值的线程从日志回溯到午夜前的基准值。生成速度首次回溯到最近 30 秒窗口前的基准值，随后增量读取，不保存正文。数据库更新延迟时，数字可能晚一轮显示。部分日志读取失败时数字变色，悬停查看提示。
-
-## 对话行的 AI 响应
-
-主对话本轮结束后，若 Orca 的 orchestration.db 中仍有该会话直接派发且尚未结束的任务，显示「子任务运行中（数量）」。阶段回复未读时附加「未读」，快捷键按工作中处理。独立子任务保留在各自工作树中，使用 26px 单行、转折箭头和状态圆点。蓝色表示运行，灰色表示结束或空闲，橙色表示待确认，红色表示异常。悬停查看主对话、状态和用量。子任务不显示未读、仅选中时贴边、不参与 ⌘ ⌥ → 跳转，折叠后只汇总待确认和异常。点击仍可打开，不修改 Orca 原生未读记录。派发结束后恢复主对话原生状态。普通刷新在 4.5 秒内复用成功读取的派发关系，快捷键、工作区增删和面板恢复显示时重新查询。查询失败时显示提示并沿用原生状态。
-
-AI 已完成且后台任务仍在运行时，列表显示静态青绿色显示器图标。回复未读时，左侧同时显示绿色对勾，支持 `⌘ ⌥ →` 跳转。读完后只保留显示器。对话行显示「后台运行」和上轮首 Token 耗时，暂停等待计时、卡顿告警和网络探测。重新提问后恢复工作中状态。
-
-各行分别读取本地 Codex 对话最新关联的主线程。仅「已输出」状态在行内显示该线程最近 30 秒的平均输出速度，缺少样本时省略。运行时按回合开始、模型消息、推理记录和工具返回时间计算距上次进展的时间，面板每秒更新数字。10 秒没新进展显示「响应较慢」，30 秒显示「疑似卡住」。识别到工具调用后等待对应工具全部返回再计时。等待确认、监控和中断不触发卡顿提示。日志不逐个记录流式 Token，长时间思考或生成也可能触发提示，无法据此确认断网。
-
-近 15 秒内有晚于最近进展的模型重试记录时显示「刚重试」，可用时显示重试序号。重试提示为红色，响应较慢和疑似卡住为橙色。完成未读时显示上轮首 Token 耗时，达到 5 秒标为橙色。悬停查看最多 10 轮的中位数、P90 和近 30 分钟重试次数。DSH 和未关联的对话保留原生状态，不显示无法取得的响应数据。
-
-对话行按最近的活动显示执行命令、编辑文件、并行工具等阶段。日志只识别出单个工具在运行、无法确定类别时，用 Orca 原生工具名补充类别。「推理更新」和「已输出」表示最近 10 秒内观察到了对应记录，以便后台采样后在下一轮展示。悬停在行内状态或贴边状态上查看首 Token 柱状图，按从旧到新排列，橙色表示耗时达到 5 秒。柱高按图中峰值缩放。
-
-面板可见时，当前、运行中、完成未读、后台监控及未完成的对话随列表刷新更新原生状态。列表先使用原生状态和已有结果，后台批量查询线程、重试和进展日志，查询期间不重复发起。连续监测同一对话时采样至少间隔 4.5 秒。工具阶段、首 Token 等明细可能晚一轮显示，折叠概览仍更新列表提示。首次最多读取每个线程日志末尾 2 MiB，后续按新增字节读取，截断、轮换或增量超过 2 MiB 时重新取末尾。已完成的对话缓存结果，离开监测范围后释放缓存。模型重试来自本机 logs_2.sqlite。这些统计只读取本机数据。
-
-概览展开且面板可见时，后台采样确认当前本地 Codex 对话至少 10 秒没有进展后，才在刷新时开始探测。此时左侧保留等待秒数或重试序号，右侧显示网络耗时。随约 5 秒一次的快照检查，持续等待时两次探测至少间隔 10 秒。恢复进展、执行工具、等待确认、切换到空闲对话或隐藏概览后不再发起探测，已发起的连接最多等待 4 秒。后台对话不触发探测。
-
-探测目标固定为本机已核对的 chatgpt.com:443，适用于当前使用该服务的 custom 和 openai 提供商。使用系统域名解析和 Node TLS 建立独立连接，验证证书后关闭，不发送 HTTP 请求、认证信息或对话内容。耗时包含解析、建连和 TLS 握手，达到 1.5 秒显示橙色，失败时显示超时、解析失败等提示。探测可达仅说明到该主机的新连接可用，无法判断原请求是否仍在思考。切换自定义服务地址或应用专用代理时，探测路径可能与实际请求不同。
-
-## 累计 Token
-
-右侧数字按对话、工作区、项目逐级汇总，悬停查看总量、提供商占比和各模型用量。用量统一以 K、M 等简写显示，占比按原始数值计算。今日 Token 和子智能体行也支持悬停。切换模型时按线程最后已知模型归类，缺失时显示「未知模型」。「—」表示暂无记录。关闭对话后，只要本机仍保留可关联的原始记录，其用量就计入原工作区。清理记录、关联丢失或数据源修正数值后，累计值可能下降。项目合计覆盖导航中列出的工作区。本机 Codex 对话包含主线程及其所有可追溯的子智能体用量，按父子关系逐层归入顶层对话，已关闭的子智能体也会计入。DSH 通过 Orca 会话记录关联本机日志，按父会话追溯子任务。能从 orchestration.db 确认派发关系时，DSH Worker 用量也计入发起对话。工作区和项目按线程归属去重，不重复累加对话小计。无法关联的独立任务不计入。历史对话能否补齐取决于本机保留的关联记录。
-
-DSH 每 30 秒检查一次 ~/.dsh/sessions 下的 v3/v4 压缩日志，用 Node 内置 zstd 解压。首次读取会话头和关联日志，之后按新增字节读取，跨午夜重新计算。只保留用量和关联元数据，流式事件中的重复用量不累加。
-
-面板刷新时通过 macOS 自带的 sqlite3 只读查询 Orca 的 agent-session-domain.db 和 ~/.codex/state_5.sqlite，按线程去重，使用当前的 tokens_used 计算 Codex 累计值，统计不调用模型。累计数据仅在 Worker 内存中保留。完整读取会替换旧结果，部分读取失败时暂时沿用缺失线程的上次结果。重启后若读取失败，暂无数据的项目显示「—」。旧版的 `tokenUsage` 原件保留供回退使用，当前版本不再读写。
-
-共享同一 Worker 的列表和今日概览共用一次用量读取。5 秒内复用同一份数据，较慢的查询完成前不重复发起，跨本地午夜重新取数。列表不会等待用量查询，首次可能显示「—」，累计值随下一次刷新补上。读取失败时提示并保留已有用量，没有可用数据时显示「—」。下一轮采样成功后自动清除提示。DSH 读取失败时跳过 30 秒缓存。当前版本不再读写旧版的 `tokenError` 诊断记录。
-
-## 数据和兼容性
-
-仅处理当前本机运行时的原生聊天，不包含终端、历史归档及远端聚合。可见时订阅智能体状态变化（agent:read）、工作区切换、新建和移除事件，120 毫秒内的通知合并处理。每 5 秒轮询一次补齐原生标签切换等可能遗漏的变化，面板恢复显示及对话操作结束时主动刷新。同一轮中相同窗格、状态和任务的重复事件会去重。项目列表缓存 60 秒，工作区增删或首次发现未知项目 ID 时提前更新。查询后仍未列入项目的文件夹不会在每次轮询时重复触发更新。每轮从 worktree.ps 和 session.tabs.listAll 获取状态和标签，缺少未读字段时再用 ui.get 校验。工作区内的对话和合并后的 Bots 列表分别按 Orca 原生活动时间（`activity.sortAt`）从新到旧排列，无标签的后台 Bot 使用 `lastActivityAt`。时间缺失的排在末尾，时间相同的保留来源顺序。回复完成等状态变化也可能让对话上移。关闭面板停止刷新。
-
-Node worker 以当前用户身份运行。通过 Orca 随附的 RuntimeClient 读取项目、工作区和标签快照，直接使用快照中的活动时间排序，不额外查询消息提纲或消息详情，不把消息正文发给面板。插件私有存储保存概览可见性、折叠、顺序、最近关闭记录和 Bot 对话标识。不改客户端文件。除上述按需 TLS 探测外，插件不主动访问外部服务。内部 Runtime 接口可能随版本变化。
-
-## 验证
-
-`node --test` 运行隔离测试。`orca plugin check . --json` 检查插件清单。HTML 面板需要在实际 Orca 窗口验证。
+[MIT License](./LICENSE) © 2026 uigdwunm

@@ -41,7 +41,7 @@ function fixture(count = 1, delay = async () => {}) {
 test("首次快捷键只看已有信息，不启动 Bot 发现", async () => {
   const f = fixture();
   try {
-    assert.equal(await f.nextUnread(), "已切换对话");
+    assert.equal(await f.nextUnread(), "Chat switched");
     assert.deepEqual(f.calls, []);
   } finally { await f.dispose(); }
 });
@@ -58,7 +58,7 @@ for (const slow of ["bots.list", "get", "bots.chats", "set"]) {
     const snapshot = f.snapshot({ resume: true });
     try {
       await started.promise;
-      assert.equal(await f.nextUnread(), "已切换对话");
+      assert.equal(await f.nextUnread(), "Chat switched");
       assert.equal((await snapshot).projects[0].items[0].items.length, 2);
       assert.equal((await f.action({ project: "p", workspace: "p", op: "select", tab: "a" })).ok, true);
       assert.equal(f.frames[0].activeTabId, "a");

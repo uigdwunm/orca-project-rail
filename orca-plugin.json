@@ -2,8 +2,16 @@
   "manifestVersion": 2,
   "id": "project-rail",
   "name": "Project Rail",
+  "icon": "icon.png",
+  "cover": { "path": "media/cover.png", "alt": "Project Rail groups Orca chats by project and workspace in one sidebar." },
+  "screenshots": [
+    { "path": "media/focus.png", "alt": "Jump to a chat awaiting input with Command–Option–Right and go back with Command–Option–Left." },
+    { "path": "media/usage.png", "alt": "The overview shows today’s token usage by provider and model, alongside system load." },
+    { "path": "media/recent.png", "alt": "The recently closed list shows each chat’s title, workspace and closing time." }
+  ],
   "version": "0.1.0",
-  "description": "项目、工作区和原生对话导航。通过本机 Orca Runtime 读取会话状态、原生活动时间并切换和关闭标签页。",
+  "license": "MIT",
+  "description": "Manage projects, workspaces, and bot chats in one macOS sidebar. Jump to chats that need input, track token usage, and restore recently closed chats.",
   "engines": { "orca": ">=1.4.316" },
   "execution": "trusted-worker",
   "main": "worker.mjs",
@@ -12,13 +20,13 @@
     "commands": [
       {
         "id": "nextUnread",
-        "title": "项目导航：按优先级切换对话",
+        "title": "Project Rail: Go to Next Priority Chat",
         "when": "global",
         "replaces": "worktree.history.forward"
       },
       {
         "id": "previousChat",
-        "title": "项目导航：返回上一个对话",
+        "title": "Project Rail: Go to Previous Chat",
         "when": "global",
         "replaces": "worktree.history.back"
       }
@@ -26,7 +34,7 @@
     "panels": [
       {
         "id": "rail",
-        "title": "项目导航",
+        "title": "Project Rail",
         "icon": "layers",
         "entry": "panel/index.html"
       }
