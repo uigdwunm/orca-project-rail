@@ -765,6 +765,26 @@
     padding: 9px 0;
     font-variant-numeric: tabular-nums;
   }
+  #overview-host {
+    display: block;
+    width: calc(100% - 20px);
+    height: 24px;
+    margin: -2px 0 6px;
+    border: 1px solid var(--line);
+    border-radius: 6px;
+    padding: 0 5px;
+    color: inherit;
+    background: var(--paper);
+    font: inherit;
+    font-size: 12px;
+    text-overflow: ellipsis;
+  }
+  #overview-host[hidden] { display: none; }
+  #host-note {
+    color: var(--ink);
+    font-size: 11px;
+    margin-bottom: 6px;
+  }
   #overview-toggle {
     color: var(--ink);
     min-width: 18px;
@@ -845,6 +865,8 @@
       <svg class="arrow" viewBox="0 0 24 24"><path d="M9 5l7 7-7 7" /></svg>
     </button>
     <section id="overview" data-label="overview">
+      <select id="overview-host" data-label="host" hidden></select>
+      <div id="host-note" role="status" hidden></div>
       <div class="pair">
         <div id="today-stat">
           <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>
@@ -2159,20 +2181,61 @@
       partial ? "warn" : "",
     );
   }
-  let sampling = false;
+  const hostPicker = $("#overview-host"), hostNote = $("#host-note");
+  let selectedHost = "local", selectedName = "", optionsKey, sampling, saveHost = Promise.resolve();
+  function hostOptions(hosts) {
+    if (!hosts) return;
+    const options = [{ id: "local", name: tr("local") }, ...hosts];
+    if (!options.some(h => h.id === selectedHost))
+      options.push({ id: selectedHost, name: selectedName || selectedHost });
+    const key = JSON.stringify(options);
+    if (key !== optionsKey) {
+      hostPicker.replaceChildren(...options.map(h => {
+        const el = document.createElement("option");
+        el.value = h.id;
+        el.textContent = h.name;
+        return el;
+      }));
+      optionsKey = key;
+    }
+    hostPicker.hidden = options.length === 1;
+    hostPicker.value = selectedHost;
+    hostPicker.title = options.find(h => h.id === selectedHost).name;
+  }
+  function note(key) {
+    hostNote.hidden = !key;
+    hostNote.textContent = key ? tr(key) : "";
+  }
   async function refreshOverview() {
-    if (document.hidden || overview.hidden || sampling) return;
-    sampling = true;
+    if (document.hidden || overview.hidden || sampling?.host === selectedHost) return;
+    const job = sampling = { host: selectedHost };
     try {
-      showOverview(await request("overview"));
+      const data = await request("overview", job);
+      if (sampling !== job) return;
+      hostOptions(data.hosts);
+      showOverview(data);
+      note(data.notice);
       overview.removeAttribute("title");
     } catch (e) {
+      if (sampling !== job) return;
       showOverview({});
+      note(selectedHost === "local" ? null : "hostUnavailable");
       overview.title = tr("overviewError") + e.message;
     } finally {
-      sampling = false;
+      if (sampling === job) sampling = null;
     }
   }
+  hostPicker.onchange = () => {
+    selectedHost = hostPicker.value;
+    selectedName = hostPicker.selectedOptions[0].textContent;
+    hostPicker.title = selectedName;
+    const value = { id: selectedHost, name: selectedName };
+    saveHost = saveHost.then(() => orca.host.call("storage.set", { key: "overviewHost", value }))
+      .catch(e => alertUser(tr("saveError") + e.message));
+    showOverview({});
+    note("loading");
+    void refreshOverview();
+  };
   function setOverview(hidden) {
     overview.hidden = hidden;
     showResponse(currentResponse);
@@ -2197,6 +2260,11 @@
     let hidden = false, loadError;
     try {
       hidden = (await orca.host.call("storage.get", { key: "overviewHidden" })).value === true;
+      const saved = (await orca.host.call("storage.get", { key: "overviewHost" })).value;
+      if (typeof saved?.id === "string" && /^(runtime|ssh):.+/.test(saved.id)) {
+        selectedHost = saved.id;
+        selectedName = typeof saved.name === "string" ? saved.name : "";
+      }
     } catch (e) {
       loadError = e;
     }
@@ -2206,10 +2274,12 @@
     tree.dataset.empty = tr("empty");
     for (const el of document.querySelectorAll("[data-text]")) el.textContent = tr(el.dataset.text);
     for (const el of document.querySelectorAll("[data-label]")) el.setAttribute("aria-label", tr(el.dataset.label));
+    if (selectedHost !== "local") hostOptions([]);
     setOverview(hidden);
     if (loadError) alertUser(tr("preferenceError") + loadError.message);
     orca.plugin.on("layoutChanged", receiveLayout);
     orca.plugin.on("botsChanged", scheduleRefresh);
+    orca.plugin.on("hostsChanged", scheduleRefresh);
     orca.plugin.on("revealChat", (target) => {
       if (document.hidden) return;
       navigationVersion++;

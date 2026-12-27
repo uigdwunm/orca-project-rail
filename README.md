@@ -20,7 +20,7 @@ Review the publisher, source, and permissions. If you trust the release, run the
 
 The sidebar uses Simplified Chinese when Orca’s UI language is Chinese and English otherwise. Reload the panel if a language change hasn't taken effect. The plugin name and command titles are in English. Project and chat names stay as written.
 
-**Access and privacy.** The Node.js worker runs with your user account's permissions. It reads local session information and Codex and DSH logs. Recently closed chat titles are stored locally. When the current response appears stalled, the plugin may test a TLS connection to `chatgpt.com:443`. See [Local data and network access](#local-data-and-network-access) before approving.
+**Access and privacy.** The Node.js worker runs with your user account's permissions. It reads local session information, native chat metadata on paired Orca servers, and local Codex and DSH logs. Recently closed chat titles are stored locally. When the current response appears stalled, the plugin may test a TLS connection to `chatgpt.com:443`. See [Local data and network access](#local-data-and-network-access) before approving.
 
 ## Navigate chats
 
@@ -43,7 +43,7 @@ After cancellation or 1.7 seconds including queue time, the plugin stops issuing
 - Expand a chat to see subagents, their token counts, and whether they have closed. An open subagent may be idle.
 - Click a chat to activate its native tab. Use × or right-click **Close chat** to request closure. Orca’s confirmation still applies. Create new projects, workspaces, and chats through Orca.
 
-Remote projects show their host name, initially the host ID until the background lookup finishes. Names are cached for a minute. Duplicate names include the ID. The rail only sees workspaces and native chats available through the local runtime. Terminals and archived history are excluded. Remote session metrics may be unavailable. System load always describes the local computer.
+Remote projects show their host name, initially the host ID until the background lookup finishes. Names are cached for a minute. Duplicate names include the ID. If Orca reports an omitted paired server, the rail uses the existing pairing to fetch that server’s projects, workspaces, and open native chats in the background. Switching, closing, and restoring run on the owning server. Orca controls which windows receive navigation. A confirmed active tab does not guarantee foreground focus on this computer. An unavailable host is retried on subsequent polls. Its missing chats do not count as closed. Terminals and archived history are excluded. The overview and chat rows use separate host selections. See [Usage and response details](#usage-and-response-details).
 
 ### Layout and recovery
 
@@ -69,13 +69,19 @@ A shortcut uses already discovered rows without waiting for discovery. A new cha
 
 ## Usage and response details
 
+With multiple hosts, use the selector above the overview to choose a computer. The default is this computer. Project Rail saves your choice locally and keeps it when you change chats or projects. Each chat, workspace, and project still gets its statistics from its own host.
+
+For full metrics, run this version on both paired Orca desktops. The receiving worker uses Orca’s existing pairing to call the read-only `readRailMetrics` command. The overview requests system and daily totals only for the selected host. Separately, chat statistics include workspace and session IDs, provider and model totals, subagent names and usage, and response timing. The command excludes titles, message bodies, raw logs and paths. Only the source machine reads its logs. Local TLS probes do not measure a remote connection.
+
+If plugin commands are unavailable, the overview tries Orca’s native host memory reading. SSH-only targets require a paired Orca server for metrics. Missing values stay blank or show a dash. An unavailable selection stays selected and retries while the overview is visible.
+
 Expand the overview to see CPU, memory use, and free disk space. Windows reports the drive containing your home folder. Memory pressure and thermal state are macOS-only. System metrics update about every 15 seconds. CPU needs two samples and changes color at 80% and 95%. Free disk space changes color below 10% and 5%. Thermal state comes from macOS, not a temperature sensor.
 
-**Tokens today** counts local Codex and DSH usage since local midnight. **Speed** is Codex output over the last 30 seconds divided by 30. Both refresh about every five seconds while the overview is visible. New Codex threads use database totals for today. Older threads use log deltas from midnight. Recent output uses incremental log reads. These numbers are estimates and may lag.
+**Tokens today** counts Codex and DSH usage since midnight on the selected host. **Speed** is Codex output over the last 30 seconds divided by 30. Both refresh about every five seconds while the overview is visible. New Codex threads use database totals for today. Older threads use log deltas from midnight. Recent output uses incremental log reads. These numbers are estimates and may lag.
 
 Hover over totals for a breakdown by provider and model. Project totals include listed workspaces. Threads count once per workspace, including attributable subagents and closed chats while their source records remain available. Model changes use the last known model per thread. Deleting records or correcting source data may lower totals. Missing data appears as a dash. Failed reads retain known totals and show a warning until recovery.
 
-For linked local Codex chats, the rail shows tool activity, recent output, response timing, and retries. TTFT means time to first token. Hover to inspect the last ten response times, median, P90, and retries over 30 minutes. Orange bars indicate at least five seconds. A retry within 15 seconds can show a retry number. The latest output or reasoning activity stays visible for up to ten seconds.
+For linked Codex chats on each host, the rail shows tool activity, recent output, response timing, and retries. TTFT means time to first token. Hover to inspect the last ten response times, median, P90, and retries over 30 minutes. Orange bars indicate at least five seconds. A retry within 15 seconds can show a retry number. The latest output or reasoning activity stays visible for up to ten seconds.
 
 After 10 seconds without observed progress the row shows **Slow response**, then **Possibly stuck** at 30 seconds. Long reasoning or generation can cause gaps in logs. Tool execution, approval waits, and background monitoring pause these alerts. A completed reply can remain unread while background work runs. Independent dispatched tasks stay in their own workspaces and are excluded from forward navigation.
 
@@ -83,8 +89,8 @@ After 10 seconds without observed progress the row shows **Slow response**, then
 
 - The worker uses Orca’s bundled RuntimeClient for workspace and tab snapshots, status, and tab actions. It sorts using native activity timestamps without extra message lookups. Visible panels merge events over 120 ms and poll roughly every five seconds.
 - It uses SQLite in read-only mode (system SQLite on macOS, the worker’s built-in SQLite on Windows) for Orca’s `agent-session-domain.db` and `orchestration.db`, and Codex’s `~/.codex/state_5.sqlite` and `logs_2.sqlite`. It reads local JSONL logs and compressed DSH v3/v4 session logs under `~/.dsh/sessions`. DSH scans normally run at most once per 30 seconds. Response sampling starts with up to 2 MiB per thread and then reads appended bytes.
-- Private plugin storage holds overview visibility, layout, recent chat identifiers, full titles and closure times, and known and pending bot chat IDs. Usage totals stay in memory. Legacy `tokenUsage` and `tokenError` keys are left untouched.
-- With the overview visible, a linked local Codex chat using the OpenAI or custom provider can trigger a DNS lookup and TLS handshake to `chatgpt.com:443` after at least ten seconds without progress. Only the current chat qualifies. Probes are at least ten seconds apart and time out after four seconds. The probe sends no HTTP request, credentials, or chat content. A custom endpoint or proxy may use a different route. The plugin makes no other direct external requests.
+- Private plugin storage holds overview visibility, the selected host ID and name, layout, recent chat identifiers, full titles and closure times, and known and pending bot chat IDs. Usage totals stay in memory. Legacy `tokenUsage` and `tokenError` keys are left untouched.
+- With the overview visible, a linked local Codex chat using the OpenAI or custom provider can trigger a DNS lookup and TLS handshake to `chatgpt.com:443` after at least ten seconds without progress. Only the current chat qualifies. Probes are at least ten seconds apart and time out after four seconds. The probe sends no HTTP request, credentials, or chat content. A custom endpoint or proxy may use a different route. Remote navigation also connects to paired Orca servers through RuntimeClient.
 
 ## Local development
 
@@ -92,7 +98,7 @@ The commands below use a POSIX shell such as Git Bash. Orca may reject a reposit
 
 ```sh
 mkdir -p .orca/dev/panel .orca/dev/media
-cp orca-plugin.json icon.png worker.mjs platform.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
+cp orca-plugin.json icon.png worker.mjs paired.mjs metrics.mjs platform.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
 cp panel/index.html panel/i18n.js panel/layout-sync.js .orca/dev/panel/
 cp media/*.png .orca/dev/media/
 orca plugin dev load .orca/dev --json

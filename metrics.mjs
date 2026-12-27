@@ -1,0 +1,184 @@
+import { addUsage } from "./usage.mjs";
+
+const commandId = "readRailMetrics";
+const version = 1;
+
+// Only send counters and the IDs needed to join them to the native inventory.
+function counters(row) {
+  return { tokens: row.tokens ?? null, parts: row.parts ?? [] };
+}
+
+export function metricsCommand(overview, read) {
+  let pending;
+  async function sampleChats() {
+    const { projects, bots, warning } = await read({ structure: true, exportStats: true });
+    const workspaces = [], chats = [];
+    function chat(workspace, t) {
+      const { probeSince, ...response } = t.response ?? {};
+      chats.push({
+        workspace, session: t.sessionId, state: t.state, started: t.stateStartedAt,
+        ...counters(t), agents: t.agents ?? [], activeTasks: t.activeTasks ?? 0,
+        ...(t.response && { response }),
+      });
+    }
+    for (const p of projects) for (const w of p.items) {
+      workspaces.push({ workspace: w.key, ...counters(w) });
+      for (const t of w.items) chat(w.key, t);
+    }
+    for (const t of bots.items) chat(t.workspace, t);
+    return { version, workspaces, chats, bots: counters(bots), partial: !!warning };
+  }
+  return async args => {
+    if (args?.section === "overview") return { version, overview: await overview() };
+    if (args?.section === "chats")
+      return pending ??= sampleChats().finally(() => { pending = null; });
+    return { version, sections: ["overview", "chats"] };
+  };
+}
+
+const count = n => Number.isSafeInteger(n) && n >= 0;
+function validParts(parts) {
+  return Array.isArray(parts) && parts.every(p => count(p?.tokens) &&
+    typeof p.provider === "string" && (p.model == null || typeof p.model === "string"));
+}
+function validCounters(row) {
+  return row && (row.tokens === null || count(row.tokens)) && validParts(row.parts);
+}
+function indexChats(data) {
+  if (!validCounters(data.bots) || !Array.isArray(data.workspaces) || !Array.isArray(data.chats))
+    throw Error("Invalid metrics");
+  const workspaces = new Map(), chats = new Map();
+  for (const w of data.workspaces) {
+    if (!validCounters(w) || typeof w.workspace !== "string") throw Error("Invalid workspace");
+    workspaces.set(w.workspace, counters(w));
+  }
+  for (const t of data.chats) {
+    if (!validCounters(t) || typeof t.workspace !== "string" || typeof t.session !== "string" ||
+        !Array.isArray(t.agents) || !t.agents.every(a => count(a?.tokens) &&
+          (a.name == null || typeof a.name === "string") && typeof a.state === "string") ||
+        (t.response && (typeof t.response.status !== "string" ||
+          (t.response.trend != null && (!Array.isArray(t.response.trend) ||
+            !t.response.trend.every(Number.isFinite))))))
+      throw Error("Invalid chat");
+    chats.set(JSON.stringify([t.workspace, t.session]), t);
+  }
+  return { workspaces, chats, bots: data.bots, partial: data.partial };
+}
+
+function validOverview(d) {
+  return d && (d.cpu == null || (Number.isFinite(d.cpu) && d.cpu >= 0 && d.cpu <= 100)) &&
+    (!d.mem || (d.mem.total > 0 && Number.isFinite(d.mem.total) && Number.isFinite(d.mem.used))) &&
+    (!d.disk || (d.disk.total > 0 && Number.isFinite(d.disk.total) && Number.isFinite(d.disk.free))) &&
+    d.usage && (d.usage.today == null || count(d.usage.today)) &&
+    (d.usage.speed == null || Number.isFinite(d.usage.speed)) && validParts(d.usage.parts ?? []);
+}
+
+export function remoteMetrics(connect, changed, now = Date.now) {
+  const servers = new Map();
+  function server(id) {
+    if (!servers.has(id)) servers.set(id, { call: connect(decodeURIComponent(id.slice(8))) });
+    return servers.get(id);
+  }
+  async function query(s, section) {
+    if (!s.plugin || now() - s.checked >= 60000) {
+      const list = await s.call("plugins.list");
+      const matches = list.filter(p => p.pluginKey === p.publisher + ".project-rail" &&
+        p.status === "running" && p.commands?.some(c => c.id === commandId));
+      if (matches.length !== 1) throw Error("Plugin unavailable");
+      s.plugin = matches[0].pluginKey;
+      s.checked = now();
+    }
+    const result = await s.call("plugins.invokeCommand", {
+      pluginKey: s.plugin, commandId, args: { section },
+    });
+    if (result?.version !== version) throw Error("Incompatible metrics");
+    return result;
+  }
+
+  async function overview(id) {
+    const s = server(id);
+    try {
+      const { overview } = await query(s, "overview");
+      if (validOverview(overview)) return overview;
+    } catch {
+      s.plugin = null;
+    }
+    // The native CPU figure covers Orca processes only. Never show it as host CPU.
+    try {
+      const { host } = await s.call("diagnostics.memory", {});
+      if (host?.totalMemory > 0 && Number.isFinite(host.totalMemory) && Number.isFinite(host.usedMemory))
+        return { mem: { total: host.totalMemory, used: host.usedMemory }, notice: "basicMetrics" };
+      return { notice: "noMetrics" };
+    } catch {
+      return { notice: "hostUnavailable" };
+    }
+  }
+
+  async function refresh(s) {
+    try {
+      s.data = indexChats(await query(s, "chats"));
+    } catch {
+      s.data = null;
+      s.plugin = null;
+    } finally {
+      s.pending = false;
+      s.updated = now();
+      changed();
+    }
+  }
+
+  function apply(projects, bots, names) {
+    let partial = false;
+    const seen = new Set();
+    function metrics(host) {
+      if (!host?.startsWith("runtime:") || !names.has(host)) return;
+      const s = server(host);
+      if (!s.pending && (s.updated == null || now() - s.updated >= 4500)) {
+        s.pending = true;
+        void refresh(s);
+      }
+      if (s.data === null || s.data?.partial) partial = true;
+      if (now() - s.updated < 10000) return s.data;
+    }
+    function chat(data, workspace, row) {
+      const t = data.chats.get(JSON.stringify([workspace, row.nativeSession ?? row.sessionId]));
+      if (!t) return;
+      Object.assign(row, counters(t), { agents: t.agents });
+      if (t.started !== row.stateStartedAt) return;
+      if (count(t.activeTasks) && t.activeTasks && ["read", "new"].includes(row.state)) {
+        row.activeTasks = t.activeTasks;
+        row.state = "run";
+      }
+      if (t.response && (t.state === row.state || (["read", "new"].includes(t.state) &&
+          ["read", "new"].includes(row.state)))) {
+        const { probeSince, ...response } = t.response;
+        row.response = response;
+      }
+    }
+    for (const p of projects) {
+      const data = metrics(p.host);
+      if (!data) continue;
+      p.tokens = null;
+      p.parts = [];
+      for (const w of p.items) {
+        const id = w.nativeWorkspace ?? w.key;
+        const total = data.workspaces.get(id);
+        if (total) {
+          Object.assign(w, total);
+          for (const part of total.parts) addUsage(p, part, part.tokens);
+        }
+        for (const t of w.items) chat(data, id, t);
+      }
+    }
+    for (const t of bots.items) {
+      const data = metrics(t.remoteHost);
+      if (!data) continue;
+      chat(data, t.nativeWorkspace ?? t.workspace, t);
+      if (seen.has(t.remoteHost)) continue;
+      seen.add(t.remoteHost);
+      for (const part of data.bots.parts) addUsage(bots, part, part.tokens);
+    }
+    return partial;
+  }
+  return { overview, apply };
+}

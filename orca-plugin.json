@@ -9,7 +9,7 @@
     { "path": "media/usage.png", "alt": "The overview shows today’s token usage by provider and model, alongside system load." },
     { "path": "media/recent.png", "alt": "The recently closed list shows each chat’s title, workspace and closing time." }
   ],
-  "version": "0.1.1",
+  "version": "0.2.0",
   "license": "MIT",
   "description": "Manage projects, workspaces, and bot chats in one Orca sidebar. Jump to chats that need input, track token usage, and restore recently closed chats.",
   "engines": { "orca": ">=1.4.316" },
@@ -18,6 +18,11 @@
   "pluginApi": 1,
   "contributes": {
     "commands": [
+      {
+        "id": "readRailMetrics",
+        "title": "Project Rail: Read Host Metrics",
+        "when": "global"
+      },
       {
         "id": "nextUnread",
         "title": "Project Rail: Go to Next Priority Chat",

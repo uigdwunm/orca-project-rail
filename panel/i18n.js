@@ -2,7 +2,13 @@
 function railStrings(locale) {
   const zh = /^zh(?:-|$)/i.test(locale);
   const strings = {
-    overview: ["Overview", "本机概览"],
+    overview: ["Overview", "主机概览"],
+    host: ["Overview host", "概览主机"],
+    local: ["This computer", "本机"],
+    basicMetrics: ["Memory only. Install or update Project Rail on this host.", "仅显示内存。请在该主机安装或更新 Project Rail。"],
+    noMetrics: ["Host metrics unavailable", "该主机暂无可用统计"],
+    sshMetrics: ["Pair an Orca server to view this SSH host’s metrics.", "请配对该 SSH 主机上的 Orca 服务器以查看统计。"],
+    hostUnavailable: ["Host offline or unavailable. Retrying…", "主机离线或不可用，正在重试…"],
     today: ["Tokens today", "今日 Token"],
     speed: ["Speed", "生成速度"],
     memory: ["RAM", "内存"],
@@ -125,6 +131,10 @@ function railStrings(locale) {
     "探测不可用": "Probe unavailable",
     "工作区列表被截断": "Workspace list truncated",
     "部分主机的工作区未返回": "Some hosts did not return their workspaces",
+    "远程已读状态暂不可用": "Remote read status unavailable",
+    "部分远程统计不可用": "Some remote metrics are unavailable",
+    "远程主机暂不可用": "Remote host unavailable",
+    "远程主机没有可用窗口": "No window available on the remote host",
     "子任务状态读取失败，沿用原生对话状态": "Subtask status unavailable. Showing Orca status.",
     "Bot 对话记录尚未保存": "Bot chat history not saved yet",
     "最近关闭记录尚未保存": "Recently closed chats not saved yet",

@@ -1,3 +1,5 @@
+import { metricsCommand, remoteMetrics } from "./metrics.mjs";
+import { pairedServers } from "./paired.mjs";
 import { createLayout } from "./layout.mjs";
 import { backgroundChats } from "./bot-chats.mjs";
 import { networkReader } from "./network.mjs";
@@ -13,11 +15,11 @@ import { overviewReader } from "./overview.mjs";
 import { paths } from "./platform.mjs";
 import { loadUsage, sharedUsage, usageTracker, sql } from "./usage.mjs";
 
-export function runtime() {
+export function runtime(environment = null) {
   const { RuntimeClient } = createRequire(import.meta.url)(paths.client);
-  const client = new RuntimeClient(paths.profile, 8000, null, null);
-  return async (method, params = null) =>
-    (await client.call(method, params)).result;
+  const client = new RuntimeClient(paths.profile, environment ? 3500 : 8000, null, environment);
+  return async (method, params = null, options) =>
+    (await client.call(method, params, options)).result;
 }
 
 function isMonitoring(status) {
@@ -101,18 +103,21 @@ export function makeReader(call, {
   loadTasks,
   background,
   getHosts = listHosts,
+  paired,
+  metrics,
+  changed,
 } = {}) {
-  let catalog, names = new Map(), checkedHosts, loadingHosts = false;
+  let catalog, names = new Map(), checkedHosts, loadingHosts;
 
   async function refreshHosts() {
-    loadingHosts = true;
     try {
       names = hostNames(await getHosts());
+      changed?.();
     } catch (error) {
       console.warn("主机名读取失败，沿用缓存或主机 ID", error.code || error.name);
     } finally {
       checkedHosts = now();
-      loadingHosts = false;
+      loadingHosts = null;
     }
   }
 
@@ -142,7 +147,7 @@ export function makeReader(call, {
         }),
     };
   }
-  return async function read({ structure = false, events = [], resume = false, poll = false, navigation = false } = {}) {
+  return async function read({ structure = false, events = [], resume = false, poll = false, navigation = false, pairedSnapshot = false, exportStats = false } = {}) {
     // worktree.ps also carries active workspace, activity order and per-pane unread.
     const reload = structure || !catalog || now() - catalog.checked >= 60000;
     const [{ worktrees, truncated, hostScope }, { snapshots }, tasks] = await Promise.all([
@@ -168,13 +173,11 @@ export function makeReader(call, {
       for (const snapshot of snapshots)
         for (const tab of snapshot.tabs || [])
           if (tab.sessionId) titles.set(tab.sessionId, tab.title);
-    let ui;
+    let ui, unreadUnavailable = false;
     const targets = [];
     const incompleteWorkspaces = new Set();
-    const layoutComplete = !truncated && !hostScope?.omittedHostIds?.length;
+    const omitted = hostScope?.omittedHostIds ?? [];
     let warning = truncated ? "工作区列表被截断" : "";
-    if (hostScope?.omittedHostIds?.length)
-      warning = [warning, "部分主机的工作区未返回"].filter(Boolean).join(" · ");
     if (tasks === null)
       warning = [warning, "子任务状态读取失败，沿用原生对话状态"].filter(Boolean).join(" · ");
     for (const w of worktrees) {
@@ -186,7 +189,9 @@ export function makeReader(call, {
         catalog.checkedIds.add(w.repoId);
         continue;
       }
+      if (exportStats && (p?.host || (w.hostId && w.hostId !== "local"))) continue;
       if (p && !p.host && w.hostId && w.hostId !== "local") p.host = w.hostId;
+      const remoteHost = w.hostId && w.hostId !== "local" ? w.hostId : p?.host;
       const s = byWorkspace.get(w.worktreeId);
       const group = {
         key: w.worktreeId,
@@ -225,10 +230,19 @@ export function makeReader(call, {
           a.paneKey?.startsWith("structured-agent-session-" + t.sessionId + ":"),
         );
         const status = t.chatStatus ?? a;
-        const parent = tasks?.parents?.get(t.sessionId);
-        const unread = parent ? false : t.background ? true : a?.activity?.unread;
-        if ((status?.state === "done" || isMonitoring(status)) && typeof unread !== "boolean")
-          ui ??= (await call("ui.get")).ui;
+        const parent = !remoteHost && tasks?.parents?.get(t.sessionId);
+        let unread = parent ? false : t.background ? true : a?.activity?.unread;
+        if ((status?.state === "done" || isMonitoring(status)) && typeof unread !== "boolean") {
+          try {
+            ui ??= (await call("ui.get")).ui;
+          } catch (error) {
+            if (!pairedSnapshot) throw error;
+            ui = {};
+            unreadUnavailable = true;
+            warning = [warning, "远程已读状态暂不可用"].filter(Boolean).join(" · ");
+          }
+          if (unreadUnavailable) unread = false;
+        }
         const ack = ui?.acknowledgedAgentsByPaneKey?.[a?.paneKey];
         const state = stateOf(status, ack, unread);
         const sortAt = t.background ? t.time : a?.activity?.sortAt;
@@ -249,7 +263,7 @@ export function makeReader(call, {
           time: Number.isFinite(sortAt) && sortAt > 0 ? sortAt : 0,
         };
         // Keep response timing tied to the main turn, even while workers continue.
-        const count = tasks?.counts.get(t.sessionId);
+        const count = !remoteHost && tasks?.counts.get(t.sessionId);
         if (parent) row.taskParent = titles.get(parent) || true;
         else if (count && (state === "new" || state === "read")) {
           row.state = "run";
@@ -257,11 +271,12 @@ export function makeReader(call, {
         }
         if (bot) {
           row.bot = bot;
+          if (remoteHost) row.remoteHost = remoteHost;
           row.workspace = w.worktreeId;
           bots.items.push(row);
         }
         group.items.push(row);
-        if (!parent && (row.active || ["run", "new", "monitoring", "fail"].includes(state)))
+        if (!remoteHost?.startsWith("runtime:") && !parent && (row.active || ["run", "new", "monitoring", "fail"].includes(state)))
           targets.push({
             row,
             session: t.sessionId,
@@ -273,6 +288,25 @@ export function makeReader(call, {
         if (t.background) row.backgroundSession = t.sessionId;
       }
     }
+    const hidden = [...catalog.hiddenProjectIds];
+    const hasServers = paired && omitted.some(id => id.startsWith("runtime:"));
+    if (getHosts && (hasServers || (!navigation && projects.some(p => p.host))) &&
+        !loadingHosts && (checkedHosts == null || now() - checkedHosts >= 60000))
+      loadingHosts = refreshHosts();
+    // A shortcut may be the first read with no visible panel to warm the cache.
+    const until = performance.now() + 400;
+    if (navigation && hasServers && loadingHosts && !names.size)
+      await Promise.race([loadingHosts, delay(400, null, { ref: false })]);
+    if (paired) {
+      const pending = paired.sync(omitted, names, resume || poll || (structure && !navigation));
+      if (navigation && pending.length)
+        await Promise.race([Promise.all(pending), delay(Math.max(1, until - performance.now()), null, { ref: false })]);
+    }
+    const remote = paired?.merge(omitted, projects, botProject, bots, hidden, incompleteWorkspaces);
+    const missing = remote?.missing ?? omitted.length;
+    const layoutComplete = !truncated && !missing;
+    warning = [warning, missing ? "部分主机的工作区未返回" : "", ...(remote?.warnings ?? [])]
+      .filter(Boolean).join(" · ");
     // Stable sort preserves source order for ties and missing activity.
     const byActivity = (a, b) => b.time - a.time;
     for (const p of projects)
@@ -299,21 +333,26 @@ export function makeReader(call, {
       }
     }
     const result = { projects, bots, warning, layoutComplete };
-    if (catalog.hiddenProjectIds.length) result.hiddenProjectIds = catalog.hiddenProjectIds;
+    if (hidden.length) result.hiddenProjectIds = hidden;
+    if (pairedSnapshot) result.botProject = botProject;
     if (navigation) return result;
-    if (getHosts && projects.some(p => p.host)) {
-      if (!loadingHosts && (checkedHosts == null || now() - checkedHosts >= 60000))
-        void refreshHosts();
-      for (const p of projects)
-        if (p.host) p.host = names.get(p.host) || p.host;
+    if (exportStats) await usage?.refresh();
+    if (usage) {
+      const localBots = { items: bots.items.filter(t => !t.remoteHost) };
+      const usageWarning = usage.apply(projects.filter(p => !p.host), localBots);
+      if (localBots.parts) Object.assign(bots, { tokens: localBots.tokens, parts: localBots.parts });
+      result.warning = [warning, usageWarning].filter(Boolean).join(" · ");
     }
-    if (usage)
-      result.warning = [warning, usage.apply(projects, bots)].filter(Boolean).join(" · ");
     if (monitor) {
       const time = now();
-      void monitor.refresh(targets, time);
+      const pending = monitor.refresh(targets, time);
+      if (exportStats) await pending;
       result.response = monitor.apply(targets, time);
     }
+    if (metrics?.apply(projects, bots, names))
+      result.warning = [result.warning, "部分远程统计不可用"].filter(Boolean).join(" · ");
+    if (getHosts) for (const p of projects)
+      if (p.host) p.host = names.get(p.host) || p.host;
     return result;
   };
 }
@@ -377,7 +416,7 @@ export default function activate(orca) {
   disposeWorker = register(orca, runtime(), loadUsage, readDispatches);
 }
 
-export function register(orca, call, load, loadTasks) {
+export function register(orca, call, load, loadTasks, { connect = runtime, getHosts = listHosts } = {}) {
   function reportStorageFailure(error) {
     const type = error.cause instanceof TypeError ? "TypeError"
       : error.cause instanceof RangeError ? "RangeError" : "Error";
@@ -416,13 +455,47 @@ export function register(orca, call, load, loadTasks) {
   void layout.initialize().catch(cause => reportStorageFailure(new Error("布局读取失败", { cause })));
   const sample = sharedUsage(load);
   const usage = load && usageTracker(sample);
-  orca.panels.handle("overview", overviewReader(sample));
+  const localOverview = overviewReader(sample);
+  const readStats = makeReader(call, {
+    usage, monitor: responseMonitor(), loadTasks, getHosts: null,
+  });
+  orca.commands?.register("readRailMetrics", metricsCommand(localOverview, readStats));
   const background = orca.storage && backgroundChats(call, orca.storage, Date.now, () => {
     void Promise.resolve().then(() => orca.panels.post("botsChanged"))
       .catch(cause => reportStorageFailure(new Error("Bot 更新通知失败", { cause })));
   }, (_, error) => reportStorageFailure(error));
   const recent = orca.storage && recentHistory(orca.storage, (_, error) => reportStorageFailure(error));
+  const changed = () => {
+    void Promise.resolve().then(() => orca.panels.post("hostsChanged"))
+      .catch(error => orca.log?.("Host refresh notification failed " + error.name));
+  };
+  const paired = pairedServers(connect, makeReader, changed);
+  const metrics = remoteMetrics(connect, changed);
+  let hostList, checked, loading;
+  function hosts() {
+    if (hostList && Date.now() - checked < 60000) return hostList;
+    return loading ??= Promise.resolve().then(getHosts).then(list => {
+      checked = Date.now();
+      return hostList = list;
+    }).finally(() => { loading = null; });
+  }
+  orca.panels.handle("overview", async input => {
+    if (!input?.host) return localOverview();
+    const id = input.host;
+    let names;
+    try {
+      names = hostNames(await hosts());
+    } catch {
+      names = hostNames(hostList ?? []);
+    }
+    const options = [...names].map(([id, name]) => ({ id, name }));
+    const data = id === "local" ? await localOverview()
+      : !names.has(id) ? { notice: "hostUnavailable" }
+      : id.startsWith("runtime:") ? await metrics.overview(id) : { notice: "sshMetrics" };
+    return { ...data, hosts: options };
+  });
   const read = makeReader(call, {
+    paired, metrics, changed, getHosts: hosts,
     usage,
     trackRecent: recent,
     monitor: responseMonitor(),
@@ -539,13 +612,18 @@ export function register(orca, call, load, loadTasks) {
       visit(navigationId(input.workspace, result.tab));
     return result;
   }));
-  return () => Promise.all([layout.dispose(), recent?.dispose(), background?.dispose()]);
+  return () => Promise.all([paired.dispose(), layout.dispose(), recent?.dispose(), background?.dispose()]);
 
   async function action(input, snapshot = last, stopped) {
+    let server, selected = false, mutated = false, signal;
     function request(method, params) {
       const reason = stopped?.();
       if (reason) throw Error(reason);
-      return call(method, params);
+      if (!server) return call(method, params);
+      if (["worktree.activate", "session.tabs.activate", "session.tabs.close",
+        "agentSession.reveal", "bots.chats.open"].includes(method)) mutated = true;
+      signal.throwIfAborted();
+      return server.request(method, params, { signal });
     }
     try {
       const { op, project, workspace, session } = input;
@@ -559,8 +637,12 @@ export function register(orca, call, load, loadTasks) {
         : snapshot.projects.find((x) => x.key === project);
       if (!p) throw Error("项目已变更，请刷新");
       if (typeof workspace !== "string") throw Error("工作区已变更，请刷新");
-      const botFolder = botChat && workspace.startsWith("folder:");
+      server = paired.route(workspace);
+      if (server) signal = AbortSignal.timeout(stopped ? 1700 : 8000);
+      const nativeWorkspace = server ? server.raw(workspace) : workspace;
+      const botFolder = botChat && nativeWorkspace.startsWith("folder:");
       const botRow = botChat && p.items.find(t => t.workspace === workspace && t.key === tab);
+      let expected;
       if (op === "dismiss") {
         // A background dismissal must never escalate to closing a native tab.
         if (!botFolder) throw Error("仅可移除后台 Bot 对话");
@@ -618,7 +700,8 @@ export function register(orca, call, load, loadTasks) {
       } else {
         const w = p.items.find((x) => x.key === workspace);
         if (!w) throw Error("工作区已变更，请刷新");
-        if (op !== "open" && !w.items.some((x) => x.key === tab))
+        expected = w.items.find(x => x.key === tab);
+        if (op !== "open" && !expected)
           throw Error("对话已变更");
       }
       const worktree = "id:" + workspace;
@@ -632,7 +715,8 @@ export function register(orca, call, load, loadTasks) {
         target = frame?.tabs.find(
           (x) => x.id === tab && x.type === "agent-session",
         );
-        if (!target?.sessionId || (botChat && target.sessionId !== botRow.sessionId))
+        if (!target?.sessionId || (botChat && target.sessionId !== botRow.sessionId) ||
+            (server && expected && target.sessionId !== expected.sessionId))
           throw Error("标签页已不存在或已变更");
         if (op === "close") {
           let r;
@@ -665,18 +749,24 @@ export function register(orca, call, load, loadTasks) {
           (x) => x.worktreeId === workspace && x.isActive,
         );
       // worktree.activate resolves Git worktrees only.
-      if (!botFolder && !(await active())) {
+      if (!botFolder && (server || !(await active()))) {
         const activation = await request("worktree.activate", {
           worktree,
-          navigation: "host",
+          navigation: server ? "all" : "host",
         });
+        if (server && (activation?.activated !== true || activation.worktreeId !== workspace))
+          throw Error("工作区切换未完成");
+        if (server && (activation.hostWindow === "unavailable" ||
+            (op === "open" && activation.hostWindow === "none")))
+          throw Error("远程主机没有可用窗口");
         // Without a host window there is no foreground workspace to observe.
         const headlessRestore =
           op === "restore" &&
           activation?.hostWindow === "none" &&
           activation.activated === true &&
           activation.worktreeId === workspace;
-        if (!headlessRestore) {
+        const remoteTab = server && activation.hostWindow === "none";
+        if (!headlessRestore && !remoteTab) {
           for (let i = 0; i < 15 && !(await active()); i++) await delay(100);
           if (!(await active()))
             throw Error(
@@ -688,11 +778,11 @@ export function register(orca, call, load, loadTasks) {
       }
       if (op === "select" || op === "restore") {
         if (botFolder) {
-          let botId = background?.owner(workspace);
+          let botId = !server && background?.owner(workspace);
           if (!botId) {
             // A native Bot tab can be selected before discovery has run.
             const { bots } = await request("bots.list", {});
-            botId = bots.find(b => "folder:" + b.folderWorkspaceId === workspace)?.id;
+            botId = bots.find(b => "folder:" + b.folderWorkspaceId === nativeWorkspace)?.id;
           }
           if (!botId) throw Error("Bot 工作区已变更，请刷新");
           const result = await request("bots.chats.open", {
@@ -723,7 +813,7 @@ export function register(orca, call, load, loadTasks) {
             )) continue;
           } else if (frame.activeTabId !== tab) continue;
           // Orca can select Bot Home when the destination workspace mounts.
-          if (botChat) {
+          if (botChat && !server) {
             let stage = "plugins.list";
             try {
               const plugins = await request("plugins.list");
@@ -742,10 +832,12 @@ export function register(orca, call, load, loadTasks) {
               }
             }
           }
+          selected = true;
           return { ok: true, tab: frame.activeTabId };
         }
         throw Error("对话未切换，请重试");
       }
+      selected = true;
       return { ok: true };
     } catch (error) {
       return {
@@ -754,6 +846,8 @@ export function register(orca, call, load, loadTasks) {
           ? "Orca 操作失败（" + error.code + "）"
           : error.message.slice(0, 120),
       };
+    } finally {
+      if (selected || mutated) paired.after(server, selected);
     }
   }
 }

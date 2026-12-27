@@ -1981,3 +1981,39 @@ test("侧栏按宿主首次回复的语言显示，其他语言默认英文，�
     assert.equal(api.message("机器人 后台对话刷新失败（EIO）"), chinese ? "机器人 后台对话刷新失败（EIO）" : "机器人 — Background chat refresh failed (EIO)");
   }
 });
+
+test("概览只有本机时隐藏选择器，切换后记住手动选择并丢弃旧主机的迟到响应", async () => {
+  const picker = { replaceChildren(...options) { this.options = options; } };
+  const hosts = [{ id: "runtime:a", name: "A" }, { id: "runtime:b", name: "B" }];
+  const slow = Promise.withResolvers(), saved = [], shown = [], requests = [];
+  const part = script.slice(script.indexOf("  const hostPicker ="), script.indexOf("  function setOverview("));
+  const { refreshOverview } = runInNewContext(part + "\n({ refreshOverview })", {
+    $: selector => selector === "#overview-host" ? picker : {},
+    overview: { removeAttribute() {} }, document: { createElement: () => ({}) },
+    tr: key => key, showOverview: data => shown.push(data.cpu),
+    orca: { host: { call: async (_, { value }) => saved.push(value.id) } },
+    request: async (_, { host }) => {
+      requests.push(host);
+      if (host === "runtime:a") return slow.promise;
+      return { hosts: requests.length === 1 ? [] : hosts, cpu: host === "local" ? 10 : 20 };
+    },
+  });
+  await refreshOverview();
+  assert.equal(picker.hidden, true);
+  await refreshOverview();
+  assert.equal(picker.hidden, false);
+  for (const option of picker.options.slice(1)) {
+    picker.selectedOptions = [option];
+    picker.value = option.value;
+    picker.onchange();
+    assert.equal(shown.at(-1), undefined);
+  }
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(shown.at(-1), 20);
+  slow.resolve({ cpu: 99, hosts });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(shown.at(-1), 20);
+  await refreshOverview();
+  assert.equal(requests.at(-1), "runtime:b");
+  assert.deepEqual(saved, ["runtime:a", "runtime:b"]);
+});
