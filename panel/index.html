@@ -1099,7 +1099,7 @@
   let structureChanged = false;
   const recentStates = new Map();
   const botEvents = new Map();
-  let resumeBots = true, pollBots = false;
+  let resumeBots = true, pollBots = false, workspaceChanged = false;
   function onAgentStatus(event) {
     if (event?.paneKey) {
       const signature = JSON.stringify([
@@ -1225,7 +1225,9 @@
       botEvents.clear();
       const resume = resumeBots, poll = pollBots;
       resumeBots = pollBots = false;
-      const data = await request("snapshot", { structure, events, resume, poll });
+      const changed = workspaceChanged;
+      workspaceChanged = false;
+      const data = await request("snapshot", { structure, events, resume, poll, workspaceChanged: changed });
       if (document.hidden) return;
       if (busy || drag || closing.length !== closeCount || beforeNavigation !== navigationVersion) {
         pending = true;
@@ -2365,7 +2367,10 @@
       void refresh();
     });
     orca.on("agent.status.changed", onAgentStatus);
-    orca.on("workspace.changed", scheduleRefresh);
+    orca.on("workspace.changed", () => {
+      workspaceChanged = true;
+      scheduleRefresh();
+    });
     orca.on("workspace.created", onStructureChange);
     orca.on("workspace.removed", onStructureChange);
     async function sync() {

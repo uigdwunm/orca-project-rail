@@ -566,7 +566,7 @@ test("诊断串联配对工作区、当前窗口、聊天和统计，不记录�
   b.stats = () => { throw Object.assign(Error("private-user secret-url"), { code: "sensitive-value" }); };
   await handlers.overview({ host: "runtime:b" });
   const log = await handlers.diagnostics();
-  assert.match(log, /Project Rail 0\.2\.7-beta\.1/);
+  assert.match(log, /Project Rail 0\.2\.7-beta\.2/);
   assert.match(log, /select.*remote[\s\S]*unmapped[\s\S]*worktree.activate.*ok[\s\S]*window.*match[\s\S]*session.tabs.activate.*ok[\s\S]*select.*ok.*ms/);
   assert.match(log, /plugins.invokeCommand.*failed/);
   assert.doesNotMatch(log, /private-user|secret-url|sensitive-value|runtime:b|rail-paired|same|shared|demo/);
@@ -732,4 +732,54 @@ test("快速切换跨主机同名会话时先进入目标窗口，缺少会话�
   assert.match(log, /cache=hit focus=other/);
   assert.match(log, /reply tab=match workspace=match session=missing/);
   assert.doesNotMatch(log, /worktree.ps|chat.inventory/);
+});
+
+test("窗口直接查询优先，错误或无效响应回退 CLI，取消时不启动 CLI", async t => {
+  const { paths } = await import("./platform.mjs");
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "rail-window-"));
+  const original = paths.client;
+  t.after(async () => { paths.client = original; await rm(dir, { recursive: true }); });
+  paths.client = join(dir, "client.cjs");
+  await writeFile(paths.client, `exports.RuntimeClient = class {
+    reads = 0;
+    async call(method) {
+      if (method !== "window.list" || ++this.reads === 2) throw Error("private-host");
+      if (this.reads === 3) return { result: { windows: [null] } };
+      return { result: { windows: [{ live: true, view: { activeWorkspace: { hostId: "local", workspaceKey: "direct" } } }] } };
+    }
+  }`);
+  let launches = 0;
+  const call = runtime(null, async () => {
+    launches++;
+    return { stdout: JSON.stringify({ result: { windows: [] } }) };
+  });
+  assert.equal((await call("client.workspace"))?.workspaceKey, "direct");
+  assert.equal(launches, 0);
+  assert.equal(await call("client.workspace"), null);
+  assert.equal(await call("client.workspace"), null);
+  assert.equal(launches, 2);
+  await assert.rejects(call("client.workspace", null, { signal: AbortSignal.abort() }), /abort/i);
+  assert.equal(launches, 2);
+});
+
+test("原生工作区变化后丢弃旧的配对焦点，下次点击先核对当前窗口", async t => {
+  const { start, handlers, b, client, writes } = fixture(t);
+  b.tab = "agent-session:same";
+  client.workspaces = [];
+  const view = { hostId: "runtime:b", workspaceKey: "w" };
+  client.view = view;
+  const dest = target((await start()).projects[2]);
+  const select = () => handlers.action({ ...dest, op: "select" });
+  assert.equal((await select()).ok, true);
+  const same = await handlers.snapshot({ workspaceChanged: true });
+  assert.equal(same.projects[2].items[0].active, true);
+  client.view = { hostId: "local", workspaceKey: "w" };
+  const away = await handlers.snapshot({ workspaceChanged: true });
+  assert.equal(away.projects[2].items[0].active, false);
+  b.onOpen = () => { client.view = view; };
+  assert.equal((await select()).ok, true);
+  assert.deepEqual(writes.map(w => w[1]), ["session.tabs.activate", "worktree.activate", "session.tabs.activate"]);
 });

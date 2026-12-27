@@ -159,3 +159,60 @@ test("工作区打开时目标标签换了会话，不再补选", async () => {
   assert.match(result.error, /标签页已不存在或已变更/);
   assert.deepEqual(activations, ["1b"]);
 });
+
+test("本机跨工作区诊断区分排队、清单、窗口打开、布局回退和重新激活", async () => {
+  const { commands } = fixture(2, 3, frame => { frame.activeTabId = "1a"; });
+  await commands.snapshot();
+  const result = await commands.action({ op: "select", project: "p", workspace: "w1", tab: "1b" });
+  assert.equal(result.ok, true, result.error);
+  const log = await commands.diagnostics();
+  assert.match(log, /queue \d+ms/);
+  assert.match(log, /select local panel/);
+  assert.equal(log.match(/chat.inventory ok \d+ms/g)?.length, 3);
+  assert.equal(log.match(/worktree.ps ok \d+ms/g)?.length, 3);
+  assert.equal(log.match(/session.tabs.activate ok \d+ms/g)?.length, 2);
+  assert.match(log, /workspace.open ok \d+ms[\s\S]*after-open tab=mismatch[\s\S]*session.tabs.activate ok[\s\S]*inventory tab=match/);
+  assert.doesNotMatch(log, /\bw1\b|\b1a\b|\b1b\b/);
+});
+
+test("本机近期原生聊天通过窗口和回执确认，跨区挂载后仍处理旧标签", async t => {
+  const handlers = {}, steps = [];
+  let workspace = "w", selected = "a", wrong = false;
+  const tabs = ["a", "b"].map(sessionId => ({
+    id: "agent-session:" + sessionId, sessionId, type: "agent-session", chatStatus: { state: "idle" },
+  }));
+  const dispose = register({
+    panels: { handle: (k, fn) => handlers[k] = fn },
+    host: { async call(method) {
+      steps.push(method);
+      workspace = "w";
+      selected = "a";
+      return { opened: true };
+    } },
+  }, async (method, params) => {
+    steps.push(method);
+    if (method === "repo.list") return { repos: [{ id: "p", displayName: "P" }] };
+    if (method === "worktree.ps") return { worktrees: [{ worktreeId: "w", isActive: workspace === "w", repoId: "p", agents: [] }] };
+    if (method === "chat.inventory") return { snapshots: [{ worktree: "w", activeTabId: "agent-session:" + selected, tabs }] };
+    if (method === "client.workspace") return { hostId: "local", workspaceKey: workspace };
+    if (method === "session.tabs.activate") {
+      selected = wrong ? "a" : "b";
+      return { worktree: "w", activeTabId: "agent-session:" + selected, tabs };
+    }
+    throw Error(method);
+  });
+  t.after(dispose);
+  const select = () => handlers.action({ op: "select", project: "p", workspace: "w", tab: "agent-session:b" });
+  await handlers.snapshot();
+  steps.length = 0;
+  assert.equal((await select()).ok, true);
+  assert.deepEqual(steps, ["session.tabs.activate", "client.workspace"]);
+  steps.length = 0;
+  workspace = "other";
+  assert.equal((await select()).ok, true);
+  assert.equal(selected, "b");
+  assert.equal(steps.filter(s => s === "chat.inventory").length, 1);
+  assert.equal(steps.filter(s => s === "session.tabs.activate").length, 2);
+  wrong = true;
+  assert.equal((await select()).ok, false);
+});

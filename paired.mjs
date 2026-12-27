@@ -185,5 +185,14 @@ export function pairedServers(connect, makeReader, changed, now = Date.now) {
     states.set(state.host, next);
     next.pending = refresh(next);
   }
-  return { sync, merge, route, cachedChat, after, dispose: () => states.clear() };
+  // An event can arrive after our own navigation. Do not erase a matching
+  // selection or infer the visible tab from a workspace-only notification.
+  async function reconcileFocus(readWindow) {
+    if (!focused) return;
+    const previous = focused;
+    const view = await readWindow();
+    if (focused === previous && (view?.hostId !== previous.host ||
+        scope(previous.host, view.workspaceKey) !== previous.workspace)) focused = null;
+  }
+  return { sync, merge, route, cachedChat, after, reconcileFocus, dispose: () => states.clear() };
 }

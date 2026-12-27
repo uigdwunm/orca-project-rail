@@ -503,11 +503,13 @@ test("面板事件触发查询，合并突发通知并补查读取期间的事�
   document.hidden = false;
   await resume();
   assert.equal(snapshotInput.resume, true);
+  assert.equal(snapshotInput.workspaceChanged, true);
   assert.equal(snapshotInput.poll, true);
   assert.deepEqual(JSON.parse(JSON.stringify(snapshotInput.events)),
     [{ id: "orca-id", workspace: "folder:one", state: "failed", receivedAt: 80, stateStartedAt: 70 }]);
   await poll.fn();
   assert.equal(snapshotInput.events.length, 0);
+  assert.equal(snapshotInput.workspaceChanged, false);
   assert.equal(reads, 7);
   assert.equal(samples, 3);
   await toggle.onclick();
