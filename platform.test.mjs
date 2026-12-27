@@ -56,3 +56,19 @@ test("内置 SQLite 只读联查带空格和中文的文件，不创建缺失的
   await assert.rejects(nativeSql(missing, "SELECT 1"));
   await assert.rejects(access(missing), { code: "ENOENT" });
 });
+
+test("Windows 诊断只显示运行目录类别、相对资源位置和模块名", async () => {
+  const { ModuleDiagnostic } = await import("./platform.mjs");
+  const exe = "C:\\Users\\alice\\daemon-host-profiles\\secret\\Orca.exe";
+  const { client } = orcaPaths("win32", exe, {}, "C:\\Users\\alice");
+  for (const [spec, expected] of [[client, "client.js"], ["ws", "ws"],
+    ["https://private-host/secret", "?"], ["ws?token=secret", "?"]]) {
+    const cause = Object.assign(Error("Cannot find module '" + spec + "'\nRequire stack: " + exe),
+      { code: "ERR_MODULE_NOT_FOUND" });
+    const error = new ModuleDiagnostic(cause, "远程调用", "session.tabs.activate", exe, client);
+    assert.equal(error.cause, cause);
+    assert.equal(error.message.split(" · ")[3], expected);
+    assert.match(error.message, /daemon-host\/resources\/app.asar.unpacked\/out\/cli\/runtime\/client.js/);
+    assert.doesNotMatch(error.message, /secret|alice|private-host|token|Require stack/);
+  }
+});

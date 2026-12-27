@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
 
@@ -29,4 +30,20 @@ export function isSessionLog(root, file, path = process.platform === "win32" ? w
   if (typeof file !== "string" || !file.endsWith(".jsonl") || !path.isAbsolute(file)) return false;
   const relative = path.relative(path.toNamespacedPath(root), path.toNamespacedPath(file));
   return !!relative && !path.isAbsolute(relative) && !relative.startsWith(".." + path.sep);
+}
+
+// Only expose the module name and a resource-relative location. Loader errors
+// can include absolute paths, connection strings and a full require stack.
+export class ModuleDiagnostic extends Error {
+  constructor(cause, stage, method, executable = process.execPath, client = paths.client) {
+    const engine = process.versions.bun ? "Bun" : process.versions.electron ? "Electron" : "Node";
+    const root = /[\\/]daemon-host(?:-profiles)?[\\/]/i.test(executable) ? "daemon-host"
+      : /[\\/]orca-runtime(?:\.exe)?$/i.test(executable) ? "orca-runtime" : "app";
+    const location = client.replaceAll("\\", "/").match(/\/resources\/(app\.asar\.unpacked\/out\/cli\/runtime\/client\.js)$/i);
+    const spec = /(?:Cannot find (?:module|package)|Module not found:?)[ :]*['"]([^'"\r\n]+)['"]/i.exec(cause.message)?.[1];
+    const name = spec && !/[?#@]|:\/\//.test(spec) ? win32.basename(spec) : "";
+    const safe = /^[a-z0-9_][a-z0-9._-]{0,63}$/i.test(name) ? name : "?";
+    super([stage, method, cause.code, safe, process.platform + "/" + engine,
+      root + "/resources/" + (location?.[1] ?? "…"), existsSync(client) ? "file OK" : "file missing"].join(" · "), { cause });
+  }
 }

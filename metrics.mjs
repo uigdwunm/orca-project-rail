@@ -1,3 +1,4 @@
+import { ModuleDiagnostic } from "./platform.mjs";
 import { addUsage } from "./usage.mjs";
 
 const commandId = "readRailMetrics";
@@ -73,6 +74,8 @@ function validOverview(d) {
     (d.usage.speed == null || Number.isFinite(d.usage.speed)) && validParts(d.usage.parts ?? []);
 }
 
+class MetricsError extends Error {}
+
 export function remoteMetrics(connect, changed, now = Date.now) {
   const servers = new Map();
   function server(id) {
@@ -81,26 +84,39 @@ export function remoteMetrics(connect, changed, now = Date.now) {
   }
   async function query(s, section) {
     if (!s.plugin || now() - s.checked >= 60000) {
-      const list = await s.call("plugins.list");
-      const matches = list.filter(p => p.pluginKey === p.publisher + ".project-rail" &&
-        p.status === "running" && p.commands?.some(c => c.id === commandId));
-      if (matches.length !== 1) throw Error("Plugin unavailable");
+      let list;
+      try {
+        list = await s.call("plugins.list");
+      } catch (cause) {
+        throw new MetricsError("读取远程插件列表失败", { cause });
+      }
+      const installed = list.filter(p => p.pluginKey === p.publisher + ".project-rail");
+      if (!installed.length) throw new MetricsError("远程插件列表未找到 Project Rail");
+      const running = installed.filter(p => p.status === "running");
+      if (!running.length) throw new MetricsError("远程 Project Rail 未运行");
+      const matches = running.filter(p => p.commands?.some(c => c.id === commandId));
+      if (!matches.length) throw new MetricsError("远程插件未提供统计命令");
+      if (matches.length > 1) throw new MetricsError("多个远程插件提供统计命令");
       s.plugin = matches[0].pluginKey;
       s.checked = now();
     }
     const result = await s.call("plugins.invokeCommand", {
       pluginKey: s.plugin, commandId, args: { section },
     });
-    if (result?.version !== version) throw Error("Incompatible metrics");
+    if (result?.version !== version) throw new MetricsError("远程统计版本不兼容");
     return result;
   }
 
   async function overview(id) {
     const s = server(id);
+    let detail;
     try {
       const { overview } = await query(s, "overview");
       if (validOverview(overview)) return overview;
-    } catch {
+      detail = "远程统计数据格式无效";
+    } catch (error) {
+      detail = error instanceof ModuleDiagnostic || error instanceof MetricsError
+        ? error.message : "远程统计命令调用失败";
       s.plugin = null;
     }
     // The native CPU figure covers Orca processes only. Never show it as host CPU.
@@ -108,10 +124,10 @@ export function remoteMetrics(connect, changed, now = Date.now) {
       const { host } = await s.call("diagnostics.memory", {});
       if (count(host?.totalMemory) && host.totalMemory > 0 &&
           count(host.usedMemory) && host.usedMemory <= host.totalMemory)
-        return { mem: { total: host.totalMemory, used: host.usedMemory }, notice: "basicMetrics" };
-      return { notice: "noMetrics" };
+        return { mem: { total: host.totalMemory, used: host.usedMemory }, notice: "basicMetrics", detail };
+      return { notice: "noMetrics", detail };
     } catch {
-      return { notice: "hostUnavailable" };
+      return { notice: "hostUnavailable", detail };
     }
   }
 

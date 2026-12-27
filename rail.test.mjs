@@ -2117,19 +2117,22 @@ test("侧栏按宿主首次回复的语言显示，其他语言默认英文，�
 });
 
 test("概览只有本机时隐藏选择器，切换后记住手动选择并丢弃旧主机的迟到响应", async () => {
+  const note = {};
   const picker = { replaceChildren(...options) { this.options = options; } };
   const hosts = [{ id: "runtime:a", name: "A" }, { id: "runtime:b", name: "B" }];
   const slow = Promise.withResolvers(), saved = [], shown = [], requests = [];
   const part = script.slice(script.indexOf("  const hostPicker ="), script.indexOf("  function setOverview("));
   const { refreshOverview } = runInNewContext(part + "\n({ refreshOverview })", {
-    $: selector => selector === "#overview-host" ? picker : {},
+    $: selector => selector === "#overview-host" ? picker : note,
+    message: text => text,
     overview: { removeAttribute() {} }, document: { createElement: () => ({}) },
     tr: key => key, showOverview: data => shown.push(data.cpu),
     orca: { host: { call: async (_, { value }) => saved.push(value.id) } },
     request: async (_, { host }) => {
       requests.push(host);
       if (host === "runtime:a") return slow.promise;
-      return { hosts: requests.length === 1 ? [] : hosts, cpu: host === "local" ? 10 : 20 };
+      return { hosts: requests.length === 1 ? [] : hosts, cpu: host === "local" ? 10 : 20,
+        ...(host === "runtime:b" && { notice: "basicMetrics", detail: "MODULE_NOT_FOUND" }) };
     },
   });
   await refreshOverview();
@@ -2149,6 +2152,7 @@ test("概览只有本机时隐藏选择器，切换后记住手动选择并丢�
   assert.equal(shown.at(-1), 20);
   await refreshOverview();
   assert.equal(requests.at(-1), "runtime:b");
+  assert.equal(note.textContent, "basicMetrics · MODULE_NOT_FOUND");
   assert.deepEqual(saved, ["runtime:a", "runtime:b"]);
 });
 
@@ -2180,4 +2184,22 @@ test("已读时间每轮按需补查一次，失败不误报未读，恢复后�
   assert.equal(other.warning, "远程已读状态暂不可用");
   assert.deepEqual(flags(other), [false, false]);
   assert.equal(reads, 2);
+});
+
+test("切换诊断经过后台刷新仍保留，下次操作开始时清除", async () => {
+  const diagnostic = {}, warning = {};
+  let result = { ok: false, diagnostic: true, error: "远程调用 · MODULE_NOT_FOUND · ws" };
+  const part = script.slice(script.indexOf("  async function action(op,"), script.indexOf("  const chatMenu ="));
+  const action = runInNewContext(part + "\naction", {
+    busy: false, active: null, navigationVersion: 0,
+    $: () => diagnostic, render() {}, refresh() { warning.textContent = "updated"; },
+    alertUser(text) { warning.textContent = text; }, message: text => text,
+    request: async () => result,
+  });
+  await action("select", {}, {}, {});
+  assert.equal(warning.textContent, "updated");
+  assert.equal(diagnostic.textContent, result.error);
+  result = { ok: true };
+  await action("select", {}, {}, {});
+  assert.equal(diagnostic.textContent, "");
 });

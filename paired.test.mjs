@@ -48,7 +48,7 @@ function fixture(t) {
       }
       assert.equal(params.worktree, "id:w");
       if (method === "worktree.activate") {
-        m.onOpen?.();
+        await m.onOpen?.();
         return { activated: true, worktreeId: m.replyId ?? "w", hostWindow: "none" };
       }
       assert.equal(params.tabId, "tab");
@@ -269,13 +269,13 @@ test("统计插件不可用时只向所选配对环境查询 CLI 内存，不转
     return { stdout: JSON.stringify({ result }) };
   }));
   const read = () => metrics.overview("runtime:a%2F1");
-  assert.deepEqual(await read(), { notice: "basicMetrics", mem: { total: 100, used: 0 } });
+  assert.deepEqual(await read(), { notice: "basicMetrics", detail: "远程插件列表未找到 Project Rail", mem: { total: 100, used: 0 } });
   assert.deepEqual(calls, [
     ["plugin", "list", "--environment", "a/1", "--json"],
     ["diagnostics", "memory", "--environment", "a/1", "--json"],
   ]);
   for (host of [null, { totalMemory: 100, usedMemory: -1 }, { totalMemory: 100, usedMemory: 101 }])
-    assert.deepEqual(await read(), { notice: "noMetrics" });
+    assert.deepEqual(await read(), { notice: "noMetrics", detail: "远程插件列表未找到 Project Rail" });
 });
 
 test("未安装插件只用远端原生内存，离线或无效主机不回退到本机", async t => {
@@ -497,4 +497,58 @@ test("标签激活时客户端已离开目标工作区，不报告成功", async
   const result = await handlers.action({ ...dest, op: "select" });
   assert.equal(result.ok, false);
   assert.match(result.error, /当前客户端未切换到远程工作区/);
+});
+
+test("真实加载失败和调用中缺少依赖分别显示阶段，统计沿用同一诊断且不暴露原始路径", async t => {
+  const { paths } = await import("./platform.mjs");
+  const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
+  const { tmpdir } = await import("node:os");
+  const { join } = await import("node:path");
+  const dir = await mkdtemp(join(tmpdir(), "private-user-"));
+  const original = paths.client;
+  t.after(async () => { paths.client = original; await rm(dir, { recursive: true }); });
+  paths.client = join(dir, "client.cjs");
+  const { start, client, handlers, b } = fixture(t);
+  const dest = target((await start()).projects[2]);
+  client.workspaces = [];
+  const call = runtime("private-host");
+  b.onOpen = () => call("worktree.activate", {});
+  const select = () => handlers.action({ ...dest, op: "select" });
+  const first = await select();
+  assert.match(first.error, /加载 RuntimeClient.*MODULE_NOT_FOUND.*client.cjs.*Node/);
+  assert.doesNotMatch(first.error, /private-|Require stack/);
+  await writeFile(paths.client, `exports.RuntimeClient = class {
+    async call() { require('./missing-transport.js'); }
+  };`);
+  const second = await select();
+  assert.match(second.error, /远程调用.*worktree.activate.*MODULE_NOT_FOUND.*missing-transport.js/);
+  assert.doesNotMatch(second.error, /private-|Require stack/);
+  b.stats = () => call("plugins.invokeCommand", {});
+  const overview = await handlers.overview({ host: "runtime:b" });
+  assert.equal(overview.notice, "basicMetrics");
+  assert.equal(overview.mem.used, 20);
+  assert.match(overview.detail, /plugins.invokeCommand.*missing-transport.js/);
+  assert.doesNotMatch(overview.detail, /private-|Require stack/);
+});
+
+test("统计提示区分插件列表不可读、未运行、命令失败和协议不兼容", async () => {
+  const plugin = { publisher: "local", pluginKey: "local.project-rail", status: "running",
+    commands: [{ id: "readRailMetrics" }] };
+  let list, result;
+  const metrics = remoteMetrics(() => async method => {
+    if (method === "plugins.list" && list) return list;
+    if (method === "plugins.invokeCommand" && result) return result;
+    if (method === "diagnostics.memory") return { host: { totalMemory: 10, usedMemory: 7 } };
+    throw Error("secret private-host");
+  });
+  const detail = async () => (await metrics.overview("runtime:a")).detail;
+  assert.match(await detail(), /插件列表/);
+  list = [{ ...plugin, status: "disabled" }];
+  assert.match(await detail(), /未运行/);
+  list = [plugin];
+  assert.equal(await detail(), "远程统计命令调用失败");
+  result = { version: 2 };
+  assert.match(await detail(), /版本/);
+  result = { version: 1, overview: { usage: { today: 123 } } };
+  assert.equal(await detail(), undefined);
 });

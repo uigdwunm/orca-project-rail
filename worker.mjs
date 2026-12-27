@@ -13,7 +13,7 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { recentHistory } from "./recent.mjs";
 import { overviewReader } from "./overview.mjs";
-import { paths } from "./platform.mjs";
+import { ModuleDiagnostic, paths } from "./platform.mjs";
 import { loadUsage, sharedUsage, usageTracker, sql } from "./usage.mjs";
 
 const runCli = promisify(execFile);
@@ -149,11 +149,18 @@ export function runtime(environment = null, execute = runCli) {
         throw Error("Orca CLI 未确认项目导航面板");
       return result;
     }
-    if (!client) {
-      const { RuntimeClient } = createRequire(import.meta.url)(paths.client);
-      client = new RuntimeClient(paths.profile, timeout, null, environment);
+    let result;
+    try {
+      if (!client) {
+        const { RuntimeClient } = createRequire(import.meta.url)(paths.client);
+        client = new RuntimeClient(paths.profile, timeout, null, environment);
+      }
+      result = (await client.call(method, params, options)).result;
+    } catch (cause) {
+      if (cause?.code !== "MODULE_NOT_FOUND" && cause?.code !== "ERR_MODULE_NOT_FOUND") throw cause;
+      const stage = !client ? "加载 RuntimeClient" : environment === null ? "本机调用" : "远程调用";
+      throw new ModuleDiagnostic(cause, stage, method);
     }
-    const result = (await client.call(method, params, options)).result;
     if (method === "session.tabs.activate" && result?.activeTabId === params.tabId)
       inventory.remember(params.worktree.slice(3), params.tabId);
     return result;
@@ -1055,6 +1062,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       selected = true;
       return { ok: true };
     } catch (error) {
+      if (error instanceof ModuleDiagnostic) return { ok: false, error: error.message, diagnostic: true };
       return {
         ok: false,
         error: error.code

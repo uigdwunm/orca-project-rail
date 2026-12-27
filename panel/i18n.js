@@ -5,7 +5,7 @@ function railStrings(locale) {
     overview: ["Overview", "主机概览"],
     host: ["Overview host", "概览主机"],
     local: ["This computer", "本机"],
-    basicMetrics: ["Memory only. Install or update Project Rail on this host.", "仅显示内存。请在该主机安装或更新 Project Rail。"],
+    basicMetrics: ["Memory only", "仅显示内存"],
     noMetrics: ["Host metrics unavailable", "该主机暂无可用统计"],
     sshMetrics: ["Pair an Orca server to view this SSH host’s metrics.", "请配对该 SSH 主机上的 Orca 服务器以查看统计。"],
     hostUnavailable: ["Host offline or unavailable. Retrying…", "主机离线或不可用，正在重试…"],
@@ -118,6 +118,17 @@ function railStrings(locale) {
 
   // Worker warnings and command errors, never project names or chat titles.
   const messages = {
+    "加载 RuntimeClient": "Loading RuntimeClient",
+    "远程调用": "Remote call",
+    "本机调用": "Local call",
+    "读取远程插件列表失败": "Could not list remote plugins",
+    "远程插件列表未找到 Project Rail": "Project Rail was not listed on the remote host",
+    "远程 Project Rail 未运行": "Remote Project Rail is not running",
+    "远程插件未提供统计命令": "Remote plugin does not expose the metrics command",
+    "多个远程插件提供统计命令": "Multiple remote plugins expose the metrics command",
+    "远程统计版本不兼容": "Incompatible remote metrics version",
+    "远程统计数据格式无效": "Invalid remote metrics data",
+    "远程统计命令调用失败": "Remote metrics command failed",
     "对话关联数据暂不可用": "Chat details unavailable",
     "Codex 日志读取失败": "Could not read the Codex log",
     "当前未选中对话": "No chat selected",

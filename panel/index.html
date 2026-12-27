@@ -750,6 +750,7 @@
   .idle {
     color: var(--ink);
   }
+  #diagnostic,
   #error {
     font-size: 12px;
     overflow-wrap: anywhere;
@@ -781,6 +782,7 @@
   }
   #overview-host[hidden] { display: none; }
   #host-note {
+    overflow-wrap: anywhere;
     color: var(--ink);
     font-size: 11px;
     margin-bottom: 6px;
@@ -882,6 +884,7 @@
       </div>
     </section>
   </div>
+  <div id="diagnostic" class="fail" role="alert"></div>
   <div id="error" role="alert"></div>
   <div id="upper" class="edge"></div>
   <div id="tree" data-text="loading"></div>
@@ -1796,6 +1799,7 @@
       $("#recent-message").textContent = tr("restoring");
       for (const item of recentList.children) item.disabled = true;
     }
+    $("#diagnostic").textContent = "";
     alertUser("");
     try {
       const r = await request("action", {
@@ -1805,6 +1809,7 @@
         tab: t?.key ?? null,
         ...(restoring ? { session: t.session } : {}),
       });
+      if (r.diagnostic && !restoring) $("#diagnostic").textContent = message(r.error);
       if (!r.ok) throw Error(message(r.error));
       if (r.closedSession)
         closing.push({ project: p, rowId: keyOf(t), session: r.closedSession });
@@ -1818,7 +1823,7 @@
         render();
       }
       if (restoring && recentBox.open) $("#recent-message").textContent = e.message;
-      else alertUser(e.message);
+      else if (!$("#diagnostic").textContent) alertUser(e.message);
     } finally {
       if (restoring) for (const item of recentList.children) item.disabled = false;
       busy = false;
@@ -2212,9 +2217,9 @@
     hostPicker.value = selectedHost;
     hostPicker.title = options.find(h => h.id === selectedHost).name;
   }
-  function note(key) {
+  function note(key, detail) {
     hostNote.hidden = !key;
-    hostNote.textContent = key ? tr(key) : "";
+    hostNote.textContent = key ? [tr(key), detail && message(detail)].filter(Boolean).join(" · ") : "";
   }
   async function refreshOverview() {
     if (document.hidden || overview.hidden || sampling?.host === selectedHost) return;
@@ -2224,7 +2229,7 @@
       if (sampling !== job) return;
       hostOptions(data.hosts);
       showOverview(data);
-      note(data.notice);
+      note(data.notice, data.detail);
       overview.removeAttribute("title");
     } catch (e) {
       if (sampling !== job) return;
