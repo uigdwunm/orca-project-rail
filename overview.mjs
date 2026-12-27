@@ -1,8 +1,8 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
-import { cpus, totalmem, homedir } from "node:os";
+import { cpus, freemem, totalmem, homedir } from "node:os";
 import { open, statfs } from "node:fs/promises";
-import { resolve } from "node:path";
+import { isSessionLog } from "./platform.mjs";
 
 import { addUsage } from "./usage.mjs";
 const run = promisify(execFile);
@@ -116,11 +116,7 @@ export function tokenMeter(root = homedir() + "/.codex") {
       }
       let state = cache.get(thread);
       try {
-        if (
-          typeof path !== "string" ||
-          !resolve(path).startsWith(root + "/") ||
-          !path.endsWith(".jsonl")
-        )
+        if (!isSessionLog(root, path))
           throw Error("日志路径异常");
         state = await sampleThread(path, state, day, now, speedOnly);
         cache.set(thread, state);
@@ -151,9 +147,11 @@ function cpuSample() {
     total += times.user + times.nice + times.sys + times.idle + times.irq;
     idle += times.idle;
   }
-  return { total, idle, model: cores[0].model, cores: cores.length };
+  return { total, idle, model: cores[0]?.model, cores: cores.length };
 }
+const mac = process.platform === "darwin";
 async function memory() {
+  if (!mac) return { used: totalmem() - freemem(), total: totalmem() };
   const vm = await command("/usr/bin/vm_stat");
   const pages = (key) => Number(vm.match(new RegExp(key + ":\\s+(\\d+)"))?.[1]);
   const used =
@@ -167,7 +165,7 @@ async function memory() {
   return { used, total: totalmem() };
 }
 async function disk() {
-  const s = await statfs("/System/Volumes/Data");
+  const s = await statfs(mac ? "/System/Volumes/Data" : homedir());
   return { total: s.blocks * s.bsize, free: s.bavail * s.bsize };
 }
 export function todayReader(load) {
@@ -213,19 +211,19 @@ export function overviewReader(load) {
     const values = await Promise.allSettled([
       memory(),
       disk(),
-      command(
+      mac ? command(
         "/usr/sbin/sysctl",
         "-n",
         "kern.memorystatus_vm_pressure_level",
         "vm.swapusage",
-      ),
-      command(
+      ) : null,
+      mac ? command(
         "/usr/bin/osascript",
         "-l",
         "JavaScript",
         "-e",
         'ObjC.import("Foundation"); $.NSProcessInfo.processInfo.thermalState',
-      ),
+      ) : null,
     ]);
     const [mem, space, pressure, heat] = values.map(
       (r) => r.value ?? null,

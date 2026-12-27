@@ -1,6 +1,6 @@
 import { open } from "node:fs/promises";
 import { homedir } from "node:os";
-import { resolve } from "node:path";
+import { isSessionLog, paths } from "./platform.mjs";
 import { pathToFileURL } from "node:url";
 import { sql } from "./usage.mjs";
 
@@ -161,16 +161,14 @@ export function responseStats(state, data, retries, now, started = 0, toolName) 
 
 const quote = (s) => "'" + s.replaceAll("'", "''") + "'";
 async function threads(ids) {
-  const db =
-    homedir() + "/Library/Application Support/Orca/agent-session-domain.db";
   const codex = pathToFileURL(root + "/state_5.sqlite").href;
   return sql(
-    db,
-    `ATTACH ${quote(codex + "?mode=ro")} AS codex;
-    SELECT r.session_id AS session,t.id,t.rollout_path AS path,t.model_provider AS provider FROM agent_session_records r
+    paths.sessions,
+    `SELECT r.session_id AS session,t.id,t.rollout_path AS path,t.model_provider AS provider FROM agent_session_records r
     JOIN codex.threads t ON t.id=json_extract(r.record_json,'$.providerHandleChain[#-1].handle.threadId')
     WHERE r.session_id IN (${ids.map(quote)}) AND json_extract(r.record_json,'$.provider')='codex'
     AND json_extract(r.record_json,'$.location.executionHostId')='local'`,
+    `ATTACH ${quote(codex + "?mode=ro")} AS codex;`,
   );
 }
 
@@ -235,8 +233,7 @@ export function responseMonitor(
       try {
         let data;
         if (row) {
-          if (typeof row.path !== "string" ||
-              !resolve(row.path).startsWith(root + "/") || !row.path.endsWith(".jsonl"))
+          if (!isSessionLog(root, row.path))
             throw Error("Codex 日志路径异常");
           data = await read(row.path, entry.id === row.id ? entry.data : null);
         }

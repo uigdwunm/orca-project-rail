@@ -570,9 +570,18 @@ test("工作区包含已关闭对话，读取失败时保留用量，缺失值�
   assert.equal(stale.projects[1].tokens, 1000);
 });
 
+async function createTestDb(file, query) {
+  const { DatabaseSync } = await import("node:sqlite");
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(query);
+  } finally {
+    db.close();
+  }
+}
+
 test("子线程和多级后代只计入父对话一次，包含已关闭线程", async (t) => {
   const { readUsage } = await import("./usage.mjs");
-  const { execFileSync } = await import("node:child_process");
   const { mkdtempSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const dir = mkdtempSync(tmpdir() + "/rail-");
@@ -586,18 +595,16 @@ test("子线程和多级后代只计入父对话一次，包含已关闭线程",
       handle: { threadId },
     })),
   });
-  execFileSync("/usr/bin/sqlite3", [
-    db,
+  await createTestDb(db,
     `CREATE TABLE agent_session_records(session_id,record_json);
     INSERT INTO agent_session_records VALUES('older','${record}');`,
-  ]);
-  execFileSync("/usr/bin/sqlite3", [
-    codex,
+  );
+  await createTestDb(codex,
     `CREATE TABLE threads(id,tokens_used,agent_nickname,created_at,rollout_path,updated_at,model);
     CREATE TABLE thread_spawn_edges(parent_thread_id,child_thread_id,status);
     INSERT INTO threads(id,tokens_used,agent_nickname,created_at) VALUES ('a',100,null,1),('b',20,'Orion',2),('c',5,null,3),('d',70,null,4);
     INSERT INTO thread_spawn_edges VALUES ('a','b','closed'),('b','c','open');`,
-  ]);
+  );
   const { call } = fixture();
   const read = readerWithUsage(
     call,
@@ -853,6 +860,7 @@ test("恢复侧栏按运行实例区分开发版和 GitHub 安装版", () => {
   const both = [installed, devRail];
   assert.equal(railPluginKey([installed], dir), installed.pluginKey);
   assert.equal(railPluginKey(both, dir), installed.pluginKey);
+  assert.equal(railPluginKey(both, "C:" + dir.replaceAll("/", "\\")), installed.pluginKey);
   assert.equal(railPluginKey(both, "/repo/.orca/dev"), devRail.pluginKey);
   assert.throws(() => railPluginKey([devRail], dir));
   assert.throws(() => railPluginKey([installed, installed], dir));
@@ -1616,18 +1624,17 @@ test("快捷键优先完成未读，再选仍有派发任务的对话", async ()
 
 test("派发统计只计同一主对话尚未结束的不同任务", async (t) => {
   const { readDispatches } = await import("./worker.mjs");
-  const { execFileSync } = await import("node:child_process");
   const { mkdtempSync, rmSync } = await import("node:fs");
   const dir = mkdtempSync((await import("node:os")).tmpdir() + "/rail-tasks-");
   t.after(() => rmSync(dir, { recursive: true }));
   const db = dir + "/orchestration.db";
-  execFileSync("/usr/bin/sqlite3", [db, `
+  await createTestDb(db, `
     CREATE TABLE dispatch_contexts(creator_orca_session_id, task_id, status, completed_at, assignee_orca_session_id);
     INSERT INTO dispatch_contexts VALUES
       ('parent',1,'dispatched',NULL,'worker'), ('parent',1,'dispatched',NULL,NULL),
       ('parent',2,'completed',1,'finished'), ('parent',3,'failed',NULL,'failed'),
       ('parent',4,'dispatched',NULL,NULL), ('other',5,'dispatched',NULL,'worker'),
-      (NULL,6,'dispatched',NULL,'orphan'), ('parent',7,'dispatched',1,NULL);`]);
+      (NULL,6,'dispatched',NULL,'orphan'), ('parent',7,'dispatched',1,NULL);`);
   assert.deepEqual(await readDispatches(db), {
     counts: new Map([["parent", 2], ["other", 1]]),
     parents: new Map([["worker", "other"], ["finished", "parent"], ["failed", "parent"]]),

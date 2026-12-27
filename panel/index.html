@@ -794,7 +794,7 @@
     color: var(--ink);
     font-size: 11px;
   }
-  .metrics div, .pair div {
+  .metrics div:not([hidden]), .pair div {
     display: flex;
     align-items: center;
     gap: 5px;
@@ -2109,13 +2109,12 @@
             gib(mem.used) +
             " / " +
             gib(mem.total) +
-            tr("pressure") +
-            pressure +
-            " · Swap " +
-            (d.swap ?? tr("unknown"))
+            (d.pressure == null ? "" : tr("pressure") + pressure) +
+            (d.swap == null ? "" : " · Swap " + d.swap)
         : tr("noMemory"),
       { 2: "warn", 4: "critical" }[d.pressure],
     );
+    $("#heat").parentElement.hidden = d.heat == null;
     metric(
       "heat",
       [tr("normal"), tr("warm"), tr("hot"), tr("overheated")][d.heat],

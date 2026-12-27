@@ -4,7 +4,7 @@
 
 侧栏跟随 Orca 的界面语言。中文环境显示简体中文，其他语言显示英文。切换语言后若未更新，请重新加载面板。插件名称和快捷键命令使用英文。
 
-同时跑着好几个项目，哪个对话在等你确认？Project Rail 把项目、工作区和 Bot 对话放进 Orca 右侧栏。按 **⌘ ⌥ →** 优先跳到等你回答的对话，再看已完成的未读回复。按 **⌘ ⌥ ←** 回到刚才的对话。
+同时跑着好几个项目，哪个对话在等你确认？Project Rail 把项目、工作区和 Bot 对话放进 Orca 右侧栏。按 **Ctrl Alt →**（Windows）或 **⌘ ⌥ →**（macOS）优先跳到等你回答的对话，再看已完成的未读回复。保持组合键，把右箭头换成左箭头即可返回。
 
 - **跟进并行任务** · 查看运行状态、子智能体进度和每条对话的 Token 用量。
 - **找回关掉的标签** · 点击项目旁的时钟箭头，恢复插件记录的最近 30 条对话。
@@ -12,7 +12,7 @@
 
 ## 从 GitHub 试用
 
-适用于 macOS 上安装在 `/Applications/Orca.app` 的 Orca 1.4.316 及以上版本。免构建，无第三方依赖。当前为预览版，依赖 Orca 内部接口。
+需要 Orca 桌面版 1.4.316 及以上版本。macOS 已实机验证。Windows 从 0.1.1 开始提供实验性支持，尚未在 Windows 实机验证。0.1.0 仅适用于 macOS。免构建，无第三方依赖。当前为预览版，依赖 Orca 内部接口。
 
 ```sh
 orca plugin install uigdwunm/orca-project-rail --json
@@ -24,11 +24,13 @@ orca plugin install uigdwunm/orca-project-rail --json
 
 ## 本地开发
 
+以下命令使用 POSIX Shell，Windows 可使用 Git Bash。
+
 在 Orca 右侧栏选择「Project Rail」，或执行 `orca plugin open local.project-rail --panel rail`。工作树含技能符号链接时，Orca 会拒绝直接加载仓库根目录。首次加载和每次修改源码后，执行以下命令同步运行文件。首次加载按 Orca 返回的权限和审批命令确认，之后运行目录的改动会自动重载。卸载用 `orca plugin dev unload .orca/dev --json`。
 
 ```sh
 mkdir -p .orca/dev/panel .orca/dev/media
-cp orca-plugin.json icon.png worker.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
+cp orca-plugin.json icon.png worker.mjs platform.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
 cp panel/index.html panel/i18n.js panel/layout-sync.js .orca/dev/panel/
 cp media/*.png .orca/dev/media/
 orca plugin dev load .orca/dev --json
@@ -41,7 +43,7 @@ orca plugin dev load .orca/dev --json
 - `⌘ ⌥ →` 每次跳过当前对话，依次优先选择等待回答或确认、完成未读、工作中的对话。包含 Bots 和折叠项。同级按进入该状态的时间从早到晚排列，时间缺失的排在同级末尾，同时间按侧栏顺序从当前位置向后循环查找。未处理的对话可以立即再次选中。没有候选时保持不动。后台监控仅在回复未读时参与。
 - `⌘ ⌥ ←` 返回上一个访问过的对话。连续按可回退最多 20 步，跳过已关闭的标签。历史仅保存在插件进程内，重载后清空。原生标签的手动切换仅在插件采样到时记录，面板隐藏时可能漏记。
 - 两个快捷键成功切换后，打开的项目导航会高亮目标对话，展开所属项目和工作区，并把项目开头滚到概览下方。项目过长时优先显示选中行，列表末尾滚动到可用边界。普通刷新不会重复定位。
-- 插件接管 Orca 的工作区历史前进和后退命令，包括菜单及快捷键。以上为 macOS 默认按键，自定义后以 Orca 设置为准。可在插件设置中关闭替换，恢复原有工作区导航。快捷键从收到命令起计时，包含排队时间。收到取消信号或达到 1.7 秒时，插件停止发起后续切换，已发送给 Orca 的请求无法撤回。面板和快捷键按同一套原生活动时间规则排列对话，排序无需额外查询消息。主机名称和统计数据在导航队列外加载。如果插件命令报错或未在 2 秒内返回，Orca 会执行原有操作。
+- 插件接管 Orca 的工作区历史前进和后退命令，包括菜单及快捷键。下文以 macOS 快捷键为例，Windows 对应默认按键为 `Ctrl Alt →` 和 `Ctrl Alt ←`，自定义后以 Orca 设置为准。可在插件设置中关闭替换，恢复原有工作区导航。快捷键从收到命令起计时，包含排队时间。收到取消信号或达到 1.7 秒时，插件停止发起后续切换，已发送给 Orca 的请求无法撤回。面板和快捷键按同一套原生活动时间规则排列对话，排序无需额外查询消息。主机名称和统计数据在导航队列外加载。如果插件命令报错或未在 2 秒内返回，Orca 会执行原有操作。
 
 ### 远程主机
 
@@ -97,7 +99,7 @@ Bots 随列表滚动，折叠后保留状态摘要和用量，记住折叠偏好
 
 ## 顶部概览
 
-点击概览栏右侧箭头折叠或展开，偏好保存在本机。仅在面板可见且概览展开时采样，悬停可查看明细。系统指标约每 15 秒更新一次，今日 Token 和生成速度仍约每 5 秒刷新。CPU 取相邻两次采样之间的全机平均值，首次采样显示「—」，达到 80% 时显示橙色，达到 95% 时显示红色。内存按匿名页、有线页和压缩页扣除可清除页估算，颜色反映系统内存压力。热状态来自 macOS 的 ProcessInfo，不显示传感器温度。磁盘显示启动盘数据卷可用空间，剩余不足 10% 或 5% 时分别提示。
+点击概览栏右侧箭头折叠或展开，偏好保存在本机。仅在面板可见且概览展开时采样，悬停可查看明细。系统指标约每 15 秒更新一次，今日 Token 和生成速度仍约每 5 秒刷新。CPU 取相邻两次采样之间的全机平均值，首次采样显示「—」，达到 80% 时显示橙色，达到 95% 时显示红色。Windows 显示物理内存使用率和用户目录所在磁盘的可用空间，隐藏热状态。macOS 内存按匿名页、有线页和压缩页扣除可清除页估算，颜色反映系统内存压力。热状态来自 macOS 的 ProcessInfo，不显示传感器温度。macOS 磁盘显示启动盘数据卷可用空间，剩余不足 10% 或 5% 时分别提示。
 
 今日 Token 按本机时间从午夜起统计 Orca 关联的本地 Codex 和 DSH 用量（含可追溯的子智能体）。生成速度仍只计算 Codex，为最近 30 秒合计输出 Token 除以 30，按用量事件更新，可能短暂跳动。今天创建的 Codex 线程直接使用数据库累计值，仅近期活跃时读取日志计算生成速度。跨日线程或缺少有效创建时间、累计值的线程从日志回溯到午夜前的基准值。生成速度首次回溯到最近 30 秒窗口前的基准值，随后增量读取，不保存正文。数据库更新延迟时，数字可能晚一轮显示。部分日志读取失败时数字变色，悬停查看提示。
 
@@ -125,7 +127,7 @@ AI 已完成且后台任务仍在运行时，列表显示静态青绿色显示�
 
 DSH 每 30 秒检查一次 ~/.dsh/sessions 下的 v3/v4 压缩日志，用 Node 内置 zstd 解压。首次读取会话头和关联日志，之后按新增字节读取，跨午夜重新计算。只保留用量和关联元数据，流式事件中的重复用量不累加。
 
-面板刷新时通过 macOS 自带的 sqlite3 只读查询 Orca 的 agent-session-domain.db 和 ~/.codex/state_5.sqlite，按线程去重，使用当前的 tokens_used 计算 Codex 累计值，统计不调用模型。累计数据仅在 Worker 内存中保留。完整读取会替换旧结果，部分读取失败时暂时沿用缺失线程的上次结果。重启后若读取失败，暂无数据的项目显示「—」。旧版的 `tokenUsage` 原件保留供回退使用，当前版本不再读写。
+面板刷新时在 macOS 使用系统 sqlite3，在 Windows 使用插件运行环境内置的 SQLite，只读查询 Orca 的 agent-session-domain.db 和 ~/.codex/state_5.sqlite，按线程去重，使用当前的 tokens_used 计算 Codex 累计值，统计不调用模型。累计数据仅在 Worker 内存中保留。完整读取会替换旧结果，部分读取失败时暂时沿用缺失线程的上次结果。重启后若读取失败，暂无数据的项目显示「—」。旧版的 `tokenUsage` 原件保留供回退使用，当前版本不再读写。
 
 共享同一 Worker 的列表和今日概览共用一次用量读取。5 秒内复用同一份数据，较慢的查询完成前不重复发起，跨本地午夜重新取数。列表不会等待用量查询，首次可能显示「—」，累计值随下一次刷新补上。读取失败时提示并保留已有用量，没有可用数据时显示「—」。下一轮采样成功后自动清除提示。DSH 读取失败时跳过 30 秒缓存。当前版本不再读写旧版的 `tokenError` 诊断记录。
 
@@ -137,7 +139,7 @@ Node worker 以当前用户身份运行。通过 Orca 随附的 RuntimeClient �
 
 ## 验证
 
-`node --test` 运行隔离测试。`orca plugin check . --json` 检查插件清单。HTML 面板需要在实际 Orca 窗口验证。
+使用 Node.js 24 或更高版本执行 `node --test` 运行隔离测试。`orca plugin check . --json` 检查插件清单。HTML 面板需要在实际 Orca 窗口验证。
 
 ## 开源许可证
 

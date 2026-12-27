@@ -2,7 +2,7 @@
 
 English · [简体中文](README.zh-CN.md)
 
-See which agent needs your input without opening every project. Project Rail puts your projects, workspaces, and bot chats in Orca’s right sidebar. Press **⌘ ⌥ →** to jump to a chat that needs attention and **⌘ ⌥ ←** to go back.
+See which agent needs your input without opening every project. Project Rail puts your projects, workspaces, and bot chats in Orca’s right sidebar. Use **Ctrl Alt →** on Windows or **⌘ ⌥ →** on macOS to jump to a chat that needs attention. Use the left arrow with the same modifiers to go back.
 
 - **Follow parallel work.** See unread replies, running tasks, and subagent activity across workspaces.
 - **Recover a tab.** Use the clock beside a project to reopen one of its 30 most recently closed chats.
@@ -10,7 +10,7 @@ See which agent needs your input without opening every project. Project Rail put
 
 ## Install the preview
 
-Requires macOS and Orca 1.4.316 or later installed at `/Applications/Orca.app`. No build step or third-party dependencies. This preview uses internal Orca interfaces that may change.
+Requires Orca desktop 1.4.316 or later. Tested on macOS. Windows support is experimental from 0.1.1 and has not yet been verified on a Windows machine. Version 0.1.0 is macOS-only. No build step or third-party dependencies. This preview uses internal Orca interfaces that may change.
 
 ```sh
 orca plugin install uigdwunm/orca-project-rail --json
@@ -24,10 +24,10 @@ The sidebar uses Simplified Chinese when Orca’s UI language is Chinese and Eng
 
 ## Navigate chats
 
-| Default shortcut | Action |
-| --- | --- |
-| ⌘ ⌥ → | Skip the current chat. Prioritize chats awaiting input, then unread replies, then working chats. |
-| ⌘ ⌥ ← | Go back up to 20 visits, skipping tabs that have closed. |
+| Windows | macOS | Action |
+| --- | --- | --- |
+| Ctrl Alt → | ⌘ ⌥ → | Skip the current chat. Prioritize chats awaiting input, then unread replies, then working chats. |
+| Ctrl Alt ← | ⌘ ⌥ ← | Go back up to 20 visits, skipping tabs that have closed. |
 
 The shortcuts replace Orca’s workspace history commands, including menu actions. Custom key bindings follow Orca settings. Chats in folded groups and discovered bot chats participate. Within each priority, the oldest state comes first. Missing times sort last. Ties follow sidebar order, wrapping from the current row. Unresolved chats can be selected again. With no candidate, the selection stays put.
 
@@ -43,7 +43,7 @@ After cancellation or 1.7 seconds including queue time, the plugin stops issuing
 - Expand a chat to see subagents, their token counts, and whether they have closed. An open subagent may be idle.
 - Click a chat to activate its native tab. Use × or right-click **Close chat** to request closure. Orca’s confirmation still applies. Create new projects, workspaces, and chats through Orca.
 
-Remote projects show their host name, initially the host ID until the background lookup finishes. Names are cached for a minute. Duplicate names include the ID. The rail only sees workspaces and native chats available through the local runtime. Terminals and archived history are excluded. Remote session metrics may be unavailable. System load always describes the local Mac.
+Remote projects show their host name, initially the host ID until the background lookup finishes. Names are cached for a minute. Duplicate names include the ID. The rail only sees workspaces and native chats available through the local runtime. Terminals and archived history are excluded. Remote session metrics may be unavailable. System load always describes the local computer.
 
 ### Layout and recovery
 
@@ -69,7 +69,7 @@ A shortcut uses already discovered rows without waiting for discovery. A new cha
 
 ## Usage and response details
 
-Expand the overview to see CPU, memory pressure, thermal state, and free startup disk space. System metrics update about every 15 seconds. CPU needs two samples and changes color at 80% and 95%. Free disk space changes color below 10% and 5%. Thermal state comes from macOS, not a temperature sensor.
+Expand the overview to see CPU, memory use, and free disk space. Windows reports the drive containing your home folder. Memory pressure and thermal state are macOS-only. System metrics update about every 15 seconds. CPU needs two samples and changes color at 80% and 95%. Free disk space changes color below 10% and 5%. Thermal state comes from macOS, not a temperature sensor.
 
 **Tokens today** counts local Codex and DSH usage since local midnight. **Speed** is Codex output over the last 30 seconds divided by 30. Both refresh about every five seconds while the overview is visible. New Codex threads use database totals for today. Older threads use log deltas from midnight. Recent output uses incremental log reads. These numbers are estimates and may lag.
 
@@ -82,17 +82,17 @@ After 10 seconds without observed progress the row shows **Slow response**, then
 ## Local data and network access
 
 - The worker uses Orca’s bundled RuntimeClient for workspace and tab snapshots, status, and tab actions. It sorts using native activity timestamps without extra message lookups. Visible panels merge events over 120 ms and poll roughly every five seconds.
-- It uses macOS SQLite in read-only mode for Orca’s `agent-session-domain.db` and `orchestration.db`, and Codex’s `~/.codex/state_5.sqlite` and `logs_2.sqlite`. It reads local JSONL logs and compressed DSH v3/v4 session logs under `~/.dsh/sessions`. DSH scans normally run at most once per 30 seconds. Response sampling starts with up to 2 MiB per thread and then reads appended bytes.
+- It uses SQLite in read-only mode (system SQLite on macOS, the worker’s built-in SQLite on Windows) for Orca’s `agent-session-domain.db` and `orchestration.db`, and Codex’s `~/.codex/state_5.sqlite` and `logs_2.sqlite`. It reads local JSONL logs and compressed DSH v3/v4 session logs under `~/.dsh/sessions`. DSH scans normally run at most once per 30 seconds. Response sampling starts with up to 2 MiB per thread and then reads appended bytes.
 - Private plugin storage holds overview visibility, layout, recent chat identifiers, full titles and closure times, and known and pending bot chat IDs. Usage totals stay in memory. Legacy `tokenUsage` and `tokenError` keys are left untouched.
 - With the overview visible, a linked local Codex chat using the OpenAI or custom provider can trigger a DNS lookup and TLS handshake to `chatgpt.com:443` after at least ten seconds without progress. Only the current chat qualifies. Probes are at least ten seconds apart and time out after four seconds. The probe sends no HTTP request, credentials, or chat content. A custom endpoint or proxy may use a different route. The plugin makes no other direct external requests.
 
 ## Local development
 
-Orca may reject a repository root containing skill symlinks. Copy the runtime files to a clean development directory after each change.
+The commands below use a POSIX shell such as Git Bash. Orca may reject a repository root containing skill symlinks. Copy the runtime files to a clean development directory after each change.
 
 ```sh
 mkdir -p .orca/dev/panel .orca/dev/media
-cp orca-plugin.json icon.png worker.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
+cp orca-plugin.json icon.png worker.mjs platform.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
 cp panel/index.html panel/i18n.js panel/layout-sync.js .orca/dev/panel/
 cp media/*.png .orca/dev/media/
 orca plugin dev load .orca/dev --json
@@ -100,7 +100,7 @@ orca plugin dev load .orca/dev --json
 
 Review the approval request on first load or after command changes. Open the panel with `orca plugin open local.project-rail --panel rail`. Remove the development folder with `orca plugin dev unload .orca/dev --json`.
 
-Run `node --test` for the isolated suite and `orca plugin check . --json` for manifest validation. Verify HTML rendering in Orca. Use a separate plugin ID and folder for layout tests to protect everyday preferences.
+Use Node.js 24 or later to run `node --test` for the isolated suite and `orca plugin check . --json` for manifest validation. Verify HTML rendering in Orca. Use a separate plugin ID and folder for layout tests to protect everyday preferences.
 
 ## License
 

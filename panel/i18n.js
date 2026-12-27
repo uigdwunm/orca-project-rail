@@ -95,7 +95,7 @@ function railStrings(locale) {
     hot: ["Hot", "高温"],
     overheated: ["Critical", "过热"],
     thermal: ["macOS thermal state", "macOS 系统热状态"],
-    diskFree: ["Startup disk free ", "启动盘可用 "],
+    diskFree: ["Disk free ", "磁盘可用 "],
     diskUsed: [" · Used ", " · 已用 "],
     noDisk: ["Disk unavailable", "磁盘暂不可用"],
     speedHint: ["Average Codex output over the last 30 seconds", "最近 30 秒 Codex 关联线程的平均输出速度"],

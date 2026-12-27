@@ -10,15 +10,12 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { recentHistory } from "./recent.mjs";
 import { overviewReader } from "./overview.mjs";
-import { homedir } from "node:os";
+import { paths } from "./platform.mjs";
 import { loadUsage, sharedUsage, usageTracker, sql } from "./usage.mjs";
 
-const resources = "/Applications/Orca.app/Contents/Resources";
 export function runtime() {
-  const { RuntimeClient } = createRequire(
-    resources + "/app.asar.unpacked/out/package.json",
-  )("./cli/runtime/client.js");
-  const client = new RuntimeClient(undefined, 8000, null, null);
+  const { RuntimeClient } = createRequire(import.meta.url)(paths.client);
+  const client = new RuntimeClient(paths.profile, 8000, null, null);
   return async (method, params = null) =>
     (await client.call(method, params)).result;
 }
@@ -47,7 +44,7 @@ export function stateOf(status, ack, unread) {
     : "read";
 }
 
-export async function readDispatches(db = homedir() + "/Library/Application Support/Orca/orchestration.db") {
+export async function readDispatches(db = paths.orchestration) {
   const rows = await sql(db, `
     SELECT creator_orca_session_id AS session, count(DISTINCT task_id) AS total, NULL AS parent
     FROM dispatch_contexts
@@ -72,7 +69,7 @@ export async function readDispatches(db = homedir() + "/Library/Application Supp
 
 async function listHosts() {
   const { stdout } = await promisify(execFile)(
-    resources + "/bin/orca", ["host", "list", "--json"], { timeout: 2500 },
+    paths.cli, ["host", "list", "--json"], { timeout: 2500, windowsHide: true },
   );
   const hosts = JSON.parse(stdout).result?.hosts;
   if (!Array.isArray(hosts)) throw Error("主机列表格式无效");
@@ -358,7 +355,7 @@ function nextTarget(rows, index) {
 // Orca loads installed workers from plugins/<pluginKey>/<contentHash>/.
 // The worker API does not expose its own key. Never pick by list order.
 export function railPluginKey(plugins, directory = import.meta.dirname) {
-  const installed = directory.match(/\/plugins\/([^/]+)\/[a-f0-9]{64}$/);
+  const installed = directory.replaceAll("\\", "/").match(/\/plugins\/([^/]+)\/[a-f0-9]{64}$/);
   const matches = plugins.filter((plugin) =>
     plugin.status === "running" &&
     plugin.pluginKey === plugin.publisher + ".project-rail" &&

@@ -4,16 +4,15 @@ import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 
 import { dshReader } from "./dsh.mjs";
-const orcaRoot = homedir() + "/Library/Application Support/Orca/";
+import { paths } from "./platform.mjs";
 const run = promisify(execFile);
 export async function readUsage(
-  db = homedir() + "/Library/Application Support/Orca/agent-session-domain.db",
+  db = paths.sessions,
   codexPath = homedir() + "/.codex/state_5.sqlite",
 ) {
   const codex = pathToFileURL(codexPath).href.replaceAll("'", "''");
   // UNION deduplicates resumed handles and stops cycles in the spawn graph.
-  const query = `ATTACH '${codex}?mode=ro' AS codex;
-    WITH RECURSIVE family(session, workspace, thread) AS (
+  const query = `WITH RECURSIVE family(session, workspace, thread) AS (
       SELECT r.session_id, json_extract(r.record_json,'$.location.workspaceId'),
         json_extract(h.value,'$.handle.threadId')
       FROM agent_session_records r, json_each(r.record_json,'$.providerHandleChain') h
@@ -29,21 +28,37 @@ export async function readUsage(
     FROM family f JOIN codex.threads t ON t.id=f.thread
     LEFT JOIN codex.thread_spawn_edges e ON e.child_thread_id=f.thread
     ORDER BY t.created_at, t.id;`;
-  return sql(db, query);
+  return sql(db, query, `ATTACH '${codex}?mode=ro' AS codex;`);
 }
-export async function sql(db, query) {
+
+// Windows has no system sqlite3 CLI. Load the worker's SQLite only for metrics.
+export async function nativeSql(db, query, attach = "") {
+  const connection = process.versions.bun
+    ? new (await import("bun:sqlite")).Database(db, 0x41) // SQLITE_OPEN_READONLY | SQLITE_OPEN_URI
+    : new (await import("node:sqlite")).DatabaseSync(db, { readOnly: true });
+  try {
+    connection.exec("PRAGMA query_only=ON;");
+    if (attach) connection.exec(attach);
+    return connection.prepare(query).all();
+  } finally {
+    connection.close();
+  }
+}
+
+export async function sql(db, query, attach = "") {
+  if (process.platform !== "darwin") return nativeSql(db, query, attach);
   const { stdout } = await run(
     "/usr/bin/sqlite3",
-    ["-readonly", "-json", db, query],
+    ["-readonly", "-json", db, attach + query],
     { timeout: 2500, maxBuffer: 4194304 },
   );
   return JSON.parse(stdout.trim() || "[]");
 }
 
 const loadDsh = dshReader(async () => {
-  const db = orcaRoot + "agent-session-domain.db";
+  const db = paths.sessions;
   const orchestration = pathToFileURL(
-    orcaRoot + "orchestration.db",
+    paths.orchestration,
   ).href.replaceAll("'", "''");
   const query = `SELECT DISTINCT r.session_id AS session,
  json_extract(r.record_json,'$.location.workspaceId') AS workspace,
@@ -56,10 +71,10 @@ const loadDsh = dshReader(async () => {
   try {
     return await sql(
       db,
-      `ATTACH '${orchestration}?mode=ro' AS orch;
- SELECT links.*, (SELECT creator_orca_session_id FROM orch.dispatch_contexts
+      `SELECT links.*, (SELECT creator_orca_session_id FROM orch.dispatch_contexts
  WHERE assignee_orca_session_id=links.session ORDER BY dispatched_at DESC LIMIT 1) AS coordinator
  FROM (${query}) links`,
+      `ATTACH '${orchestration}?mode=ro' AS orch;`,
     );
   } catch {
     // Older installations can lack the orchestration database.
