@@ -13,6 +13,10 @@ function fixture(t) {
     machines.set(id, m);
     m.call = async (method, params) => {
       if (m.offline) throw Error("offline");
+      if (method === "client.workspace") {
+        assert.equal(id, "local");
+        return client.view;
+      }
       if (m.wait) await m.wait;
       if (method === "plugins.list") return m.stats ? [{
         pluginKey: "local.project-rail", publisher: "local", status: "running", commands: [{ id: "readRailMetrics" }],
@@ -26,7 +30,7 @@ function fixture(t) {
       }
       if (method === "repo.list") return { repos: [{ id: "p", displayName: "demo" }] };
       if (method === "worktree.ps") return {
-        worktrees: [{ worktreeId: m.bot ? "folder:home" : "w", repoId: "p",
+        worktrees: [{ worktreeId: m.bot ? "folder:home" : "w", repoId: m.repoId ?? "p",
           ...(m.bot && { botHome: true, bot: "日报" }), path: "/shared", isActive: m.active, agents: [] }],
         hostScope: { omittedHostIds: id === "local" ? ["runtime:a%2F1", "runtime:b"] : [] },
       };
@@ -43,9 +47,16 @@ function fixture(t) {
         return { ok: true, workspaceId: "w", sessionId: "same" };
       }
       assert.equal(params.worktree, "id:w");
+      if (method === "worktree.activate") {
+        m.onOpen?.();
+        return { activated: true, worktreeId: m.replyId ?? "w", hostWindow: "none" };
+      }
       assert.equal(params.tabId, "tab");
       if (method === "session.tabs.close") m.open = false;
-      else assert.equal(method, "session.tabs.activate");
+      else {
+        assert.equal(method, "session.tabs.activate");
+        if (m.onActivate) m.onActivate();
+      }
       return {};
     };
     return m;
@@ -191,14 +202,13 @@ test("打开配对工作区只切换当前客户端，独立于服务器的激�
   assert.equal(writes.length, 1);
 });
 
-test("本机缺少配对工作区或匹配不唯一时不切换工作区或标签", async t => {
+test("本机工作区列表截断或匹配不唯一时不切换工作区或标签", async t => {
   const { start, handlers, client, writes } = fixture(t);
   const dest = target((await start()).projects[1]);
   client.truncated = true;
   assert.match((await handlers.action({ ...dest, op: "open" })).error, /无法唯一识别/);
   client.truncated = false;
   const [row] = client.workspaces.splice(1, 1);
-  assert.match((await handlers.action({ ...dest, op: "select" })).error, /无法唯一识别/);
   client.workspaces.push(row, { ...row, id: "duplicate" });
   assert.match((await handlers.action({ ...dest, op: "open" })).error, /无法唯一识别/);
   assert.deepEqual(writes, []);
@@ -375,4 +385,116 @@ test("Windows 仅报告本机且遗漏列表为空时，仍从配对 Mac 获取�
   await handlers.snapshot();
   await settle();
   assert.equal((await handlers.snapshot()).projects.length, 2);
+});
+
+test("Windows 只列本机工作区时，按配对主机和原始会话 ID 切换，核对客户端窗口", async t => {
+  const { start, a, client, handlers, writes } = fixture(t);
+  const dest = target((await start()).projects[1]);
+  client.workspaces = client.workspaces.slice(0, 1);
+  client.view = { hostId: "local", workspaceKey: "w" };
+  a.onOpen = () => { client.view = { hostId: "runtime:a%2F1", workspaceKey: "w" }; };
+  const result = await handlers.action({ ...dest, op: "select" });
+  assert.equal(result.ok, true, result.error);
+  assert.equal(result.tab, dest.tab);
+  assert.deepEqual(writes.map(w => w[1]), ["worktree.activate", "session.tabs.activate"]);
+  assert.deepEqual(writes[0][2], { worktree: "id:w", navigation: "all" });
+  const activation = writes.find(w => w[1] === "session.tabs.activate");
+  assert.deepEqual(activation, ["a/1", "session.tabs.activate", {
+    worktree: "id:w", tabId: "tab", navigation: "all",
+  }]);
+  assert.ok(writes.every(w => w[0] === "a/1"));
+});
+
+test("远程工作区已换项目时拒绝操作，即使工作区和标签 ID 没变", async t => {
+  const { start, a, client, handlers, writes } = fixture(t);
+  const dest = target((await start()).projects[1]);
+  client.workspaces = [];
+  a.repoId = "moved";
+  assert.match((await handlers.action({ ...dest, op: "select" })).error, /远程工作区已变更/);
+  assert.deepEqual(writes, []);
+});
+
+test("客户端窗口仍显示另一台主机的同 ID 工作区时，远程激活不算成功", async t => {
+  const { start, client, handlers, writes } = fixture(t);
+  const dest = target((await start()).projects[1]);
+  client.workspaces = [];
+  client.view = { hostId: "runtime:b", workspaceKey: "w" };
+  const result = await handlers.action({ ...dest, op: "select" });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /当前客户端未切换到远程工作区/);
+  assert.deepEqual(writes.map(w => w[1]), ["worktree.activate"]);
+});
+
+test("客户端工作区核对只查询本机窗口，多窗口时仅接受当前窗口", async () => {
+  const target = { hostId: "runtime:mac", workspaceKey: "w" };
+  const other = { hostId: "local", workspaceKey: "w" };
+  const windows = [
+    { live: true, focused: false, view: { activeWorkspace: other } },
+    { live: true, focused: true, view: { activeWorkspace: target } },
+  ];
+  const local = runtime(null, async (_, args) => {
+    assert.deepEqual(args, ["window", "list", "--environment", "local", "--json"]);
+    return { stdout: JSON.stringify({ result: { windows } }) };
+  });
+  assert.deepEqual(await local("client.workspace"), target);
+  windows[1].focused = false;
+  assert.equal(await local("client.workspace"), null);
+  windows[0].live = false;
+  assert.deepEqual(await local("client.workspace"), target);
+  await assert.rejects(runtime("mac")("client.workspace"), /只能从当前客户端/);
+});
+
+test("没有本机工作区映射时，拒绝已被其他会话复用的远程标签", async t => {
+  const { start, a, client, handlers, writes } = fixture(t);
+  const dest = target((await start()).projects[1]);
+  client.workspaces = [];
+  a.session = "other";
+  assert.match((await handlers.action({ ...dest, op: "select" })).error, /标签页已不存在或已变更/);
+  assert.deepEqual(writes, []);
+});
+
+test("工作区没有本机映射时允许无窗口服务器，已打开后不再广播工作区切换", async t => {
+  const { start, client, handlers, writes, a } = fixture(t);
+  const dest = target((await start()).projects[1]);
+  client.workspaces = [];
+  a.active = false;
+  a.onOpen = () => { client.view = { hostId: "runtime:a%2F1", workspaceKey: "w" }; };
+  assert.equal((await handlers.action({ ...dest, op: "open" })).ok, true);
+  assert.equal((await handlers.action({ ...dest, op: "select" })).ok, true);
+  assert.deepEqual(writes.map(w => w[1]), ["worktree.activate", "session.tabs.activate"]);
+});
+
+test("配对服务器返回不一致的工作区 ID 时禁止继续激活聊天", async t => {
+  const { start, client, handlers, writes, a } = fixture(t);
+  const dest = target((await start()).projects[1]);
+  client.workspaces = [];
+  a.replyId = "other";
+  const result = await handlers.action({ ...dest, op: "select" });
+  assert.equal(result.ok, false);
+  assert.deepEqual(writes.map(w => w[1]), ["worktree.activate"]);
+});
+
+test("从最近关闭恢复未映射的远程聊天时，先进入工作区再激活标签", async t => {
+  const { start, read, client, handlers, writes, b } = fixture(t);
+  const dest = target((await start()).projects[2]);
+  client.workspaces = [];
+  b.onOpen = () => { client.view = { hostId: "runtime:b", workspaceKey: "w" }; };
+  assert.equal((await handlers.action({ ...dest, op: "close" })).ok, true);
+  const { session } = (await read()).projects[2].recent[0];
+  const result = await handlers.action({ ...dest, op: "restore", session });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(writes.map(w => w[1]), [
+    "session.tabs.close", "agentSession.reveal", "worktree.activate", "session.tabs.activate",
+  ]);
+});
+
+test("标签激活时客户端已离开目标工作区，不报告成功", async t => {
+  const { start, client, handlers, b } = fixture(t);
+  const dest = target((await start()).projects[2]);
+  client.workspaces = [];
+  client.view = { hostId: "runtime:b", workspaceKey: "w" };
+  b.onActivate = () => { client.view = { hostId: "local", workspaceKey: "w" }; };
+  const result = await handlers.action({ ...dest, op: "select" });
+  assert.equal(result.ok, false);
+  assert.match(result.error, /当前客户端未切换到远程工作区/);
 });

@@ -142,6 +142,8 @@ function railStrings(locale) {
     "部分远程统计不可用": "Some remote metrics are unavailable",
     "远程主机暂不可用": "Remote host unavailable",
     "远程工作区已变更，请刷新": "Remote workspace changed. Please refresh.",
+    "当前客户端未切换到远程工作区": "This client did not switch to the remote workspace.",
+    "客户端窗口列表格式无效": "Invalid client window list.",
     "当前客户端无法唯一识别此远程工作区": "This client could not uniquely identify the remote workspace.",
     "当前客户端未打开工作区": "This client did not open the workspace.",
     "子任务状态读取失败，沿用原生对话状态": "Subtask status unavailable. Showing Orca status.",

@@ -26,6 +26,8 @@ function connection(host, call) {
       return { worktrees: result.worktrees.map(w => ({
         ...w, worktreeId: key(w.worktreeId), repoId: key(w.repoId),
       })) };
+    if (method === "worktree.activate")
+      return { ...result, worktreeId: key(result?.worktreeId) };
     if (method === "agentSession.reveal")
       return { ...result, workspaceId: key(result.workspaceId), sessionId: key(result.sessionId) };
     return result;

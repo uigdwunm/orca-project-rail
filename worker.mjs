@@ -66,6 +66,15 @@ export function runtime(environment = null, execute = runCli) {
   const inventory = chatInventory(environment === null);
   let client;
   return async (method, params = null, options) => {
+    if (method === "client.workspace") {
+      if (environment !== null) throw Error("只能从当前客户端读取窗口");
+      const result = await callCli(["window", "list"], "读取客户端窗口", options?.signal);
+      const live = result?.windows?.filter(w => w.live);
+      if (!live) throw Error("客户端窗口列表格式无效");
+      const candidates = live.length === 1 ? live : live.filter(w => w.focused);
+      const window = candidates.length === 1 ? candidates[0] : null;
+      return window?.view?.activeWorkspace ?? null;
+    }
     if (method === "chat.acknowledgements")
       return environment === null ? readAcknowledgements() : null;
     if (method === "chat.inventory")
@@ -783,7 +792,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       const reason = stopped?.();
       if (reason) throw Error(reason);
       if (!server) return call(method, params);
-      if (["session.tabs.activate", "session.tabs.close",
+      if (["worktree.activate", "session.tabs.activate", "session.tabs.close",
         "agentSession.reveal", "bots.chats.open"].includes(method)) mutated = true;
       signal.throwIfAborted();
       return server.request(method, params, { signal });
@@ -817,8 +826,8 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         background.dismiss(workspace, id);
         return { ok: true, closedSession: id };
       }
-      // Paired IDs are only meaningful on their own server. Resolve a unique
-      // local Host API ID before any tab selection or session restoration.
+      // Resolve local projections by host and path. A paired workspace may
+      // exist only on its server, without a local Host API workspace ID.
       let workspaceId = workspace, current;
       const pairedWorkspace = server && !botFolder && op !== "close";
       if (pairedWorkspace || op === "restore" || (botFolder && op === "select")) {
@@ -826,13 +835,15 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         current = worktrees.find(w => w.worktreeId === workspace && !w.isArchived);
       }
       if (pairedWorkspace) {
-        if (!current?.path) throw Error("远程工作区已变更，请刷新");
+        if (!current?.path || (!botChat && (current.bot || current.repoId !== project)) ||
+            (botChat && op === "select" && (!botRow || current.bot?.trim() !== botRow.bot)))
+          throw Error("远程工作区已变更，请刷新");
         const { workspaces, truncated } = await orca.host.call("workspace.list");
         const matches = workspaces.filter(w => w.hostId === server.host && w.path === current.path);
-        if (truncated || matches.length !== 1 || !matches[0].id ||
-            workspaces.some(w => w !== matches[0] && w.id === matches[0].id))
+        workspaceId = matches[0]?.id ?? null;
+        if (truncated || matches.length > 1 || (matches.length === 1 &&
+            (!workspaceId || workspaces.some(w => w !== matches[0] && w.id === workspaceId))))
           throw Error("当前客户端无法唯一识别此远程工作区");
-        workspaceId = matches[0].id;
       }
       if (op === "restore") {
         const record = p.recent?.find(
@@ -923,6 +934,12 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       const active = async () => {
         if (pairedWorkspace) {
           signal.throwIfAborted();
+          if (workspaceId === null) {
+            const reason = stopped?.();
+            if (reason) throw Error(reason);
+            const view = await call("client.workspace", null, { signal });
+            return view?.hostId === server.host && view.workspaceKey === nativeWorkspace;
+          }
           return (await orca.host.call("workspace.readContext"))?.workspaceId === workspaceId;
         }
         return (await request("worktree.ps", {})).worktrees.some(
@@ -935,26 +952,35 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         navigation: "all",
       });
       // Showing the workspace first can mark its previously selected chat as read.
-      if (op === "select" && !botFolder) await activateTab();
+      const unmapped = pairedWorkspace && workspaceId === null;
+      if (op === "select" && !botFolder && !unmapped) await activateTab();
       if (!botFolder && !(await active())) {
         const reason = stopped?.();
         if (reason) throw Error(reason);
         signal?.throwIfAborted();
-        const result = await orca.host.call("workspace.open", { workspaceId });
-        if (!result?.opened) throw Error("当前客户端未打开工作区");
+        if (unmapped) {
+          // The client subscribes to tab changes once it enters the workspace.
+          const result = await request("worktree.activate", { worktree, navigation: "all" });
+          if (result.activated !== true || result.worktreeId !== workspace)
+            throw Error("工作区切换未完成");
+        } else {
+          const result = await orca.host.call("workspace.open", { workspaceId });
+          if (!result?.opened) throw Error("当前客户端未打开工作区");
+        }
         for (let i = 0; !(await active()); i++) {
+          if (i === 15 && unmapped) throw Error("当前客户端未切换到远程工作区");
           if (i === 15)
             throw Error(op === "restore" ? "已恢复对话，但工作区切换未完成" : "工作区切换未完成");
           await delay(100);
         }
-        if (op === "select") {
+        if (op === "select" || (unmapped && op === "restore")) {
           // Mounting may restore the workspace's former tab. Check the layout
           // without the selection cached before workspace.open.
           const inventory = await request("chat.inventory", { verifyAfterOpen: true });
           const frame = inventory.snapshots.find(x => x.worktree === workspace);
-          if (!frame?.tabs?.some(t => t.id === tab && t.sessionId === target.sessionId))
+          if (!frame?.tabs?.some(t => t.id === tab && t.sessionId === (op === "restore" ? session : target.sessionId)))
             throw Error("标签页已不存在或已变更");
-          if (frame.activeTabId !== tab) {
+          if (!unmapped && frame.activeTabId !== tab) {
             if (!(await active())) throw Error("工作区已变更，请刷新");
             await activateTab();
           }
@@ -982,7 +1008,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           if (!result.focused) throw Error("Orca 未切换到 Bot 对话");
           // The public chat ID can resolve to a different native session ID.
           openedSession = result.sessionId;
-        } else if (op === "restore") {
+        } else if (op === "restore" || unmapped) {
           await activateTab();
         }
         // Allow delayed layout writes after activation. The shortcut's
@@ -1020,6 +1046,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
               }
             }
           }
+          if (unmapped && !(await active())) throw Error("当前客户端未切换到远程工作区");
           selected = true;
           return { ok: true, tab: frame.activeTabId };
         }
