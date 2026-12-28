@@ -70,10 +70,17 @@ export function pairedServers(connect, makeReader, changed, now = Date.now) {
   const states = new Map();
   let focused, localSelection;
 
-  async function refresh(state) {
+  async function refresh(state, inventory) {
     const { host, call } = state;
     try {
-      const read = makeReader(call, { getHosts: null });
+      // A close check already reads the native inventory after the mutation.
+      const read = makeReader(inventory ? async (method, ...args) => {
+        if (method === "chat.inventory") {
+          const verified = await inventory;
+          if (verified || states.get(host) !== state) return verified;
+        }
+        return call(method, ...args);
+      } : call, { getHosts: null });
       const data = qualify(host, await read({ pairedSnapshot: true }));
       if (states.get(host) !== state) return;
       state.data = data;
@@ -85,7 +92,8 @@ export function pairedServers(connect, makeReader, changed, now = Date.now) {
       if (states.get(host) === state) {
         state.pending = null;
         state.checked = now();
-        changed();
+        // The close handler notifies panels after clearing its pending marker.
+        if (!inventory) changed();
       }
     }
   }
@@ -176,14 +184,15 @@ export function pairedServers(connect, makeReader, changed, now = Date.now) {
     return { target, focus };
   }
 
-  function after(state, selected, workspace) {
+  function after(state, selected, workspace, inventory) {
     if (selected) focused = state ? { host: state.host, workspace } : null;
     if (!state || states.get(state.host) !== state) return;
     // Discard reads started before the mutation, including late failures.
     const next = { ...state };
     if (!selected) next.checked = undefined;
     states.set(state.host, next);
-    next.pending = refresh(next);
+    next.pending = refresh(next, inventory);
+    return next.pending;
   }
   // An event can arrive after our own navigation. Do not erase a matching
   // selection or infer the visible tab from a workspace-only notification.

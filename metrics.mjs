@@ -82,26 +82,32 @@ export function remoteMetrics(connect, changed, now = Date.now) {
     if (!servers.has(id)) servers.set(id, { call: connect(decodeURIComponent(id.slice(8))) });
     return servers.get(id);
   }
+  async function discover(s) {
+    let list;
+    try {
+      list = await s.call("plugins.list");
+    } catch (cause) {
+      throw new MetricsError("读取远程插件列表失败", { cause });
+    }
+    const installed = list.filter(p => p.pluginKey === p.publisher + ".project-rail");
+    if (!installed.length) throw new MetricsError("远程插件列表未找到 Project Rail");
+    const running = installed.filter(p => p.status === "running");
+    if (!running.length) throw new MetricsError("远程 Project Rail 未运行");
+    const matches = running.filter(p => p.commands?.some(c => c.id === commandId));
+    if (!matches.length) throw new MetricsError("远程插件未提供统计命令");
+    if (matches.length > 1) throw new MetricsError("多个远程插件提供统计命令");
+    s.plugin = matches[0].pluginKey;
+    s.checked = now();
+    return s.plugin;
+  }
   async function query(s, section) {
-    if (!s.plugin || now() - s.checked >= 60000) {
-      let list;
-      try {
-        list = await s.call("plugins.list");
-      } catch (cause) {
-        throw new MetricsError("读取远程插件列表失败", { cause });
-      }
-      const installed = list.filter(p => p.pluginKey === p.publisher + ".project-rail");
-      if (!installed.length) throw new MetricsError("远程插件列表未找到 Project Rail");
-      const running = installed.filter(p => p.status === "running");
-      if (!running.length) throw new MetricsError("远程 Project Rail 未运行");
-      const matches = running.filter(p => p.commands?.some(c => c.id === commandId));
-      if (!matches.length) throw new MetricsError("远程插件未提供统计命令");
-      if (matches.length > 1) throw new MetricsError("多个远程插件提供统计命令");
-      s.plugin = matches[0].pluginKey;
-      s.checked = now();
+    let pluginKey = s.plugin;
+    if (!pluginKey || now() - s.checked >= 60000) {
+      s.discovery ??= discover(s).finally(() => { s.discovery = null; });
+      pluginKey = await s.discovery;
     }
     const result = await s.call("plugins.invokeCommand", {
-      pluginKey: s.plugin, commandId, args: { section },
+      pluginKey, commandId, args: { section },
     });
     if (result?.version !== version) throw new MetricsError("远程统计版本不兼容");
     return result;

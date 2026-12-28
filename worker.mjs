@@ -378,7 +378,7 @@ export function makeReader(call, {
   }
   return async function read({ structure = false, events = [], resume = false, poll = false, navigation = false, pairedSnapshot = false, exportStats = false } = {}) {
     // worktree.ps also carries active workspace, activity order and per-pane unread.
-    const reload = structure || !catalog || now() - catalog.checked >= 60000;
+    const reload = structure || !catalog || now() - catalog.checked >= (navigation ? 6000 : 60000);
     const [{ worktrees, truncated, hostScope }, inventory, tasks] = await Promise.all([
       call("worktree.ps", {}),
       call("chat.inventory"),
@@ -514,6 +514,7 @@ export function makeReader(call, {
               status.mainAgent.stateStartedAt > (ack ?? 0)))),
           time: Number.isFinite(sortAt) && sortAt > 0 ? sortAt : 0,
         };
+        if (t.hostId && (pairedSnapshot || t.hostId !== "local")) row.hostId = t.hostId;
         // Keep response timing tied to the main turn, even while workers continue.
         const count = !remoteHost && tasks?.counts.get(t.sessionId);
         if (parent) row.taskParent = titles.get(parent) || true;
@@ -770,6 +771,8 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
     loadTasks,
     background,
   });
+  const pendingCloses = new Set();
+  const shutdown = new AbortController();
   let last, lastReadAt;
   const network = networkReader();
   orca.panels.handle("network", () => network(last?.response?.probeSince));
@@ -815,13 +818,13 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
     lastReadAt = started;
     visit(navigationRows(result).find((row) => row.active)?.id);
     const { preferences, ...data } = layout.apply(result);
-    return { ...data, layout: sharedLayout(preferences) };
+    return { ...data, layout: sharedLayout(preferences), pendingCloses: [...pendingCloses] };
   }));
 
   async function navigate(back, stopped) {
     let reason = stopped();
     if (reason) return reason;
-    const data = await read({ structure: true, navigation: true });
+    const data = await read({ navigation: true });
     const snapshot = layout.apply(data, { navigation: true });
     reason = stopped();
     if (reason) return reason;
@@ -896,7 +899,10 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
     return result;
   });
   orca.panels.handle("action", input => panelAction(input, Date.now()));
-  return () => Promise.all([paired.dispose(), layout.dispose(), recent?.dispose(), background?.dispose()]);
+  return () => {
+    shutdown.abort();
+    return Promise.all([paired.dispose(), layout.dispose(), recent?.dispose(), background?.dispose()]);
+  };
 
   async function action(input, snapshot = last, stopped, queuedAt) {
     const log = diagnostics.trace();
@@ -904,12 +910,53 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
     if (queuedAt !== undefined) log("queue " + (start - queuedAt) + "ms");
     const operation = operations.includes(input?.op) ? input.op : "invalid";
     const result = await performAction(input, snapshot, stopped, log);
-    log(operation + (result.ok ? " ok " : " failed ") + (Date.now() - start) + "ms");
+    log(operation + (result.pendingClose ? " accepted " : result.ok ? " ok " : " failed ") + (Date.now() - start) + "ms");
     return result;
   }
 
+  async function confirmClose(readInventory, workspace, tab, session, host) {
+    for (let i = 0; i < 12; i++) {
+      if (i) await delay(125);
+      const inventory = await readInventory();
+      const tabs = inventory.snapshots.find(s => s.worktree === workspace)?.tabs;
+      const covered = inventory.complete ? coversHost(inventory, host) : !!tabs;
+      if (covered && !tabs?.some(x => x.id === tab || x.sessionId === session)) return inventory;
+    }
+    throw Error("未能确认关闭，请查看原生标签页");
+  }
+
+  function verifyCloseInBackground(server, workspace, target, signal, log) {
+    const session = target.sessionId;
+    pendingCloses.add(session);
+    // Keep native IDs so the paired refresh can consume this same inventory.
+    const native = id => server ? server.raw(id) : id;
+    const readInventory = () => {
+      shutdown.signal.throwIfAborted();
+      signal?.throwIfAborted();
+      return diagnostics.measure(log, "chat.inventory", () => server
+        ? server.call("chat.inventory", null, { signal })
+        : call("chat.inventory", null, { signal: shutdown.signal }));
+    };
+    const inventory = confirmClose(readInventory, native(workspace), native(target.key), native(session), target.hostId)
+      .then(result => {
+        log("close confirmed");
+        return result;
+      }).catch(error => {
+        if (shutdown.signal.aborted) return null;
+        log("close unconfirmed " + failureDetails(error));
+        void Promise.resolve().then(() => orca.panels.post("closeUnconfirmed", { session }))
+          .catch(cause => orca.log?.("Close notification failed " + cause.name));
+        return null;
+      });
+    const refreshed = server && paired.after(server, false, workspace, inventory);
+    void Promise.all([inventory, refreshed]).then(() => {
+      pendingCloses.delete(session);
+      if (!shutdown.signal.aborted) changed();
+    });
+  }
+
   async function performAction(input, snapshot, stopped, log) {
-    let server, selected = false, mutated = false, signal;
+    let server, selected = false, mutated = false, signal, pendingClose;
     function request(method, params) {
       const reason = stopped?.();
       if (reason) throw Error(reason);
@@ -1035,11 +1082,18 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         if (op !== "open" && !expected)
           throw Error("对话已变更");
         const age = Date.now() - lastReadAt;
-        // Shortcuts retain their live tab check and cancellation point.
-        quickLocal = !stopped && !server && !p.host && op === "select" && !w.tabsMissing &&
-          snapshot.layoutComplete && snapshot === last && age >= 0 && age <= 6000 &&
+        // Shortcuts just read the native inventory within their 1.7s deadline.
+        const fresh = !!stopped || (snapshot === last && age >= 0 && age <= 6000);
+        quickLocal = !server && !p.host && (op === "select" || op === "close") && !w.tabsMissing &&
+          (!expected.hostId || expected.hostId === "local") &&
+          snapshot.layoutComplete && fresh &&
           !!expected.sessionId && tab === "agent-session:" + expected.sessionId;
         if (quickLocal) log("local cache=hit");
+      }
+      if (op === "close" && expected) {
+        if (pendingCloses.has(expected.sessionId)) return { ok: true, canceled: true };
+        if (server) cached = paired.cachedChat(server, project, workspace, tab);
+        if (cached) log("close cache=hit");
       }
       const worktree = "id:" + workspace;
       let target, localConfirmed = false;
@@ -1060,31 +1114,29 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         if (!target?.sessionId || (botChat && target.sessionId !== botRow.sessionId) ||
             (expected && target.sessionId !== expected.sessionId))
           throw Error("标签页已不存在或已变更");
-        if (op === "close") {
-          let r;
-          try {
-            r = await request("session.tabs.close", {
-              worktree,
-              tabId: tab,
-              reason: "user",
-            });
-          } catch (error) {
-            const canceled = "session_tab_close_canceled";
-            if (error.code === canceled || error.message === canceled)
-              return { ok: true, canceled: true };
-            throw error;
-          }
-          if (r.refused) throw Error("Orca 未允许关闭，请在原生标签页确认");
-          for (let i = 0; i < 12; i++) {
-            const inventory = await request("chat.inventory");
-            const tabs = inventory.snapshots.find(s => s.worktree === workspace)?.tabs;
-            const covered = inventory.complete ? coversHost(inventory, target.hostId) : !!tabs;
-            if (covered && !tabs?.some(x => x.id === tab || x.sessionId === target.sessionId))
-              return { ok: true, closedSession: target.sessionId };
-            await delay(125);
-          }
-          throw Error("未能确认关闭，请查看原生标签页");
+      }
+      if (op === "close") {
+        let r;
+        try {
+          r = await request("session.tabs.close", {
+            worktree,
+            tabId: tab,
+            reason: "user",
+          });
+        } catch (error) {
+          const canceled = "session_tab_close_canceled";
+          if (error.code === canceled || error.message === canceled)
+            return { ok: true, canceled: true };
+          throw error;
         }
+        if (r.refused) throw Error("Orca 未允许关闭，请在原生标签页确认");
+        if (cached || quickLocal) {
+          if (quickLocal) lastReadAt = undefined;
+          pendingClose = target;
+          return { ok: true, pendingClose: target.sessionId };
+        }
+        await confirmClose(() => request("chat.inventory"), workspace, tab, target.sessionId, target.hostId);
+        return { ok: true, closedSession: target.sessionId };
       }
       const active = async () => {
         if (pairedWorkspace) {
@@ -1105,6 +1157,8 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           return match;
         }
         if (quickLocal) {
+          const reason = stopped?.();
+          if (reason) throw Error(reason);
           try {
             const view = await diagnostics.measure(log, "window.list",
               () => call("client.workspace", null, { log }));
@@ -1321,7 +1375,8 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           : error.message.slice(0, 120),
       };
     } finally {
-      if (selected || mutated) paired.after(server, selected, input.workspace);
+      if (pendingClose) verifyCloseInBackground(server, input.workspace, pendingClose, signal, log);
+      else if (selected || mutated) paired.after(server, selected, input.workspace);
     }
   }
 }

@@ -193,7 +193,62 @@ test("保留空项目，仅随原生活动排序时间变化调整顺序", async
   tabs[0].chatStatus.state = "done";
   assert.equal((await current())[0].name, "older");
 });
-test("直接关闭目标对话，错工作区和失效标签不执行关闭", async () => {
+test("本机普通会话关闭不预读，复核挂起时不阻塞队列，确认之前不重复关闭", async t => {
+  const { call, tabs, writes } = fixture();
+  const handlers = {}, steps = [];
+  const gate = Promise.withResolvers();
+  const confirmed = Promise.withResolvers();
+  const dispose = register({
+    panels: {
+      handle: (name, fn) => handlers[name] = fn,
+      post(name) { if (name === "hostsChanged" && writes.length) confirmed.resolve(); },
+    },
+  }, async (method, params) => {
+    steps.push(method);
+    if (method === "chat.inventory" && writes.length) await gate.promise;
+    return call(method, params);
+  });
+  t.after(() => { gate.resolve(); return dispose(); });
+  await handlers.snapshot();
+  const close = { op: "close", project: "p", workspace: "w", tab: tabs[0].id };
+  steps.length = 0;
+  const result = handlers.action(close);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(steps, ["session.tabs.close", "chat.inventory"]);
+  assert.deepEqual(await result, { ok: true, pendingClose: "older" });
+  assert.deepEqual(await handlers.action(close), { ok: true, canceled: true });
+  assert.equal(writes.length, 1);
+  gate.resolve();
+  await confirmed.promise;
+  assert.deepEqual((await handlers.snapshot()).pendingCloses, []);
+  assert.match(await handlers.diagnostics(), /close confirmed/);
+});
+
+test("本机复核未覆盖目标主机时等待完整清单，不提前报告关闭", async t => {
+  const { call, tabs, writes } = fixture();
+  const handlers = {};
+  let checks = 0;
+  const confirmed = Promise.withResolvers();
+  const dispose = register({
+    panels: { handle: (name, fn) => handlers[name] = fn,
+      post(name) { if (name === "hostsChanged" && checks) confirmed.resolve(); } },
+  }, async (method, params) => {
+    if (method === "chat.inventory" && writes.length)
+      return { snapshots: [], complete: true, hosts: ++checks === 1 ? ["other"] : ["local"] };
+    return call(method, params);
+  });
+  t.after(dispose);
+  await handlers.snapshot();
+  const result = await handlers.action({ op: "close", project: "p", workspace: "w", tab: tabs[0].id });
+  assert.equal(result.pendingClose, "older");
+  assert.doesNotMatch(await handlers.diagnostics(), /close confirmed/);
+  await confirmed.promise;
+  assert.equal(checks, 2);
+  assert.match(await handlers.diagnostics(), /close confirmed/);
+});
+
+test("本机快照过期时实时核对，错工作区和失效标签不执行关闭", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 100000 });
   const { call, writes, tabs } = fixture(),
     handlers = {};
   register({ panels: { handle: (k, v) => (handlers[k] = v) } }, call);
@@ -204,6 +259,7 @@ test("直接关闭目标对话，错工作区和失效标签不执行关闭", as
     false,
   );
   assert.equal(writes.length, 0);
+  t.mock.timers.tick(6100);
   assert.deepEqual(await handlers.action(action), { ok: true, closedSession: "older" });
   assert.equal((await handlers.action(action)).ok, false);
   assert.deepEqual(writes, [
@@ -1482,23 +1538,27 @@ test("取消排队的回退和正在读数据的前进后，不切换、不通�
   assert.deepEqual(activations, ["0"]);
 });
 
-test("目标标签复核时取消，不再发出激活请求", async () => {
-  const { call } = fixture();
-  const controller = new AbortController();
-  const commands = {}, writes = [];
-  let checks = 0;
-  register({
-    panels: { handle() {} },
-    commands: { register: (name, fn) => commands[name] = fn },
-  }, async (method, args) => {
-    if (method === "chat.inventory" && ++checks === 2) controller.abort();
-    if (method.endsWith(".activate")) writes.push(method);
-    return call(method, args);
+for (const opaque of [false, true]) {
+  test(`${opaque ? "非会话标签复核" : "原生会话快照读取"}时取消，不再发出激活请求`, async () => {
+    const { call, tabs } = fixture();
+    if (opaque) for (const tab of tabs) tab.id = "opaque-" + tab.sessionId;
+    const controller = new AbortController();
+    const commands = {}, writes = [];
+    let checks = 0;
+    register({
+      panels: { handle() {} },
+      commands: { register: (name, fn) => commands[name] = fn },
+    }, async (method, args) => {
+      if (method === "chat.inventory" && ++checks === (opaque ? 2 : 1)) controller.abort();
+      if (method.endsWith(".activate")) writes.push(method);
+      return call(method, args);
+    });
+    assert.equal(await commands.nextUnread({}, { signal: controller.signal }), "Navigation canceled");
+    assert.equal(checks, opaque ? 2 : 1);
+    await commands.previousChat();
+    assert.deepEqual(writes, []);
   });
-  assert.equal(await commands.nextUnread({}, { signal: controller.signal }), "Navigation canceled");
-  await commands.previousChat();
-  assert.deepEqual(writes, []);
-});
+}
 
 test("快捷键期限包含排队时间，超时后即使查询返回也不补跳", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
@@ -2186,6 +2246,25 @@ test("已读时间每轮按需补查一次，失败不误报未读，恢复后�
   assert.equal(other.warning, "远程已读状态暂不可用");
   assert.deepEqual(flags(other), [false, false]);
   assert.equal(reads, 2);
+});
+
+test("配对关闭等待后台确认时保留动画目标，只有进入最近关闭列表才显示计数", async () => {
+  const project = { key: "p", id: 1 };
+  const item = { project, rowId: "2", session: "s" };
+  let badges = 0;
+  const part = script.slice(script.indexOf("  const closing ="), script.indexOf("  let pendingReveal"));
+  const { closing, showClosed } = runInNewContext(part + "\n({ closing, showClosed })", {
+    matchMedia: () => ({ matches: true }), setTimeout() {},
+    document: { createElement: () => ({ setAttribute() {} }) },
+    tree: { querySelector: () => ({ querySelector() {}, append() { badges++; }, animate() {} }) },
+  });
+  closing.push(item);
+  await showClosed({ pendingCloses: ["s"], projects: [project] });
+  assert.equal(closing.length, 1);
+  assert.equal(badges, 0);
+  await showClosed({ pendingCloses: [], projects: [{ ...project, recent: [{ session: "s" }] }] });
+  assert.equal(closing.length, 0);
+  assert.equal(badges, 1);
 });
 
 test("切换诊断经过后台刷新仍保留，下次操作开始时清除", async () => {

@@ -216,3 +216,46 @@ test("本机近期原生聊天通过窗口和回执确认，跨区挂载后仍�
   wrong = true;
   assert.equal((await select()).ok, false);
 });
+
+test("本机快捷键复用刚读取的会话和完整回执，回退仍实时选目标，跨区复核挂载布局", async t => {
+  const steps = [], commands = {};
+  const handle = (name, fn) => commands[name] = fn;
+  const tabs = ["a", "b"].map(sessionId => ({
+    id: "agent-session:" + sessionId, sessionId, type: "agent-session",
+    chatStatus: { state: "waiting" },
+  }));
+  let activeTabId = tabs[0].id, workspace = "w";
+  const dispose = register({
+    panels: { handle, post() {} }, commands: { register: handle },
+    host: { async call(method) {
+      assert.equal(method, "workspace.open");
+      workspace = "w";
+      activeTabId = tabs[0].id;
+      return { opened: true };
+    } },
+  }, async (method, params) => {
+    steps.push(method);
+    if (method === "repo.list") return { repos: [{ id: "p" }] };
+    if (method === "worktree.ps") return { worktrees: [{ worktreeId: "w", repoId: "p", isActive: true, agents: [] }] };
+    if (method === "chat.inventory") return { complete: true, snapshots: [{ worktree: "w", activeTabId, tabs }] };
+    if (method === "client.workspace") return { hostId: "local", workspaceKey: workspace };
+    if (method === "session.tabs.activate") {
+      activeTabId = params.tabId;
+      return { worktree: "w", activeTabId, tabs };
+    }
+    throw Error(method);
+  });
+  t.after(dispose);
+  await commands.snapshot();
+  for (const navigate of [commands.nextUnread, commands.previousChat]) {
+    steps.length = 0;
+    assert.equal(await navigate(), "Chat switched");
+    assert.deepEqual(steps, ["worktree.ps", "chat.inventory", "session.tabs.activate", "client.workspace"]);
+  }
+  workspace = "other";
+  steps.length = 0;
+  assert.equal(await commands.nextUnread(), "Chat switched");
+  assert.equal(activeTabId, tabs[1].id);
+  assert.equal(steps.filter(m => m === "chat.inventory").length, 2);
+  assert.equal(steps.filter(m => m === "session.tabs.activate").length, 2);
+});

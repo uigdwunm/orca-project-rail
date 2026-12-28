@@ -19,6 +19,7 @@ function fixture(t) {
         return client.view;
       }
       m.onRead?.(method);
+      if (method === "chat.inventory" && m.inventoryGate) await m.inventoryGate;
       if (m.wait) await m.wait;
       if (method === "plugins.list") return m.stats ? [{
         pluginKey: "local.project-rail", publisher: "local", status: "running", commands: [{ id: "readRailMetrics" }],
@@ -54,8 +55,10 @@ function fixture(t) {
         return { activated: true, worktreeId: m.replyId ?? "w", hostWindow: "none" };
       }
       assert.equal(params.tabId, m.tab ?? "tab");
-      if (method === "session.tabs.close") m.open = false;
-      else {
+      if (method === "session.tabs.close") {
+        if (m.refuse) return { refused: true };
+        m.open = false;
+      } else {
         assert.equal(method, "session.tabs.activate");
         if (m.onActivate) m.onActivate();
         return m.reply ?? { activeTabId: params.tabId, worktree: "w",
@@ -85,7 +88,7 @@ function fixture(t) {
   };
   const dispose = register({
     host: client,
-    panels: { handle, post() {} }, commands: { register: handle },
+    panels: { handle, post: (name, data) => client.onPost?.(name, data) }, commands: { register: handle },
     storage: { async get() {}, async set() {} },
   }, local.call, null, null, {
     getHosts: async () => [a, b].map(({ id }) => ({ kind: "environment", id, name: id })),
@@ -124,6 +127,75 @@ test("配对服务器同 ID 隔离，快捷键跨主机切换和回退", async t
   assert.deepEqual((await read()).projects.map(p => p.items[0].items[0].active), [false, true, false]);
   assert.equal(await handlers.previousChat(), "Chat switched");
   assert.equal(writes.at(-1)[0], "local");
+});
+
+test("配对会话型标签直接关闭，复核与刷新共用清单且不阻塞下一次操作", async t => {
+  const { start, handlers, b, writes, read } = fixture(t);
+  b.tab = "agent-session:same";
+  const projects = (await start()).projects;
+  const close = { ...target(projects[2]), op: "close" };
+  const gate = Promise.withResolvers();
+  t.after(() => gate.resolve());
+  b.inventoryGate = gate.promise;
+  const calls = [];
+  b.onRead = method => calls.push(method);
+  const result = handlers.action(close);
+  await settle();
+  assert.equal(calls[0], "session.tabs.close");
+  assert.deepEqual(await Promise.race([result, settle()]), {
+    ok: true, pendingClose: projects[2].items[0].items[0].sessionId,
+  });
+  assert.deepEqual((await read()).pendingCloses, [projects[2].items[0].items[0].sessionId]);
+  const next = handlers.action({ ...target(projects[0]), op: "select" });
+  assert.equal((await Promise.race([next, settle()]))?.ok, true);
+  await handlers.action(close);
+  assert.equal(writes.filter(([, method]) => method === "session.tabs.close").length, 1);
+  gate.resolve();
+  await settle();
+  assert.equal(calls.filter(method => method === "chat.inventory").length, 1);
+  assert.equal((await read()).projects[2].recent.length, 1);
+  assert.match(await handlers.diagnostics(), /close confirmed/);
+});
+
+test("配对关闭复核出错时通知面板，不把仍在的会话记入历史或重发关闭", async t => {
+  const { start, handlers, b, client, writes, read } = fixture(t);
+  b.tab = "agent-session:same";
+  const dest = target((await start()).projects[2]);
+  const events = [];
+  client.onPost = name => events.push(name);
+  b.onRead = method => {
+    if (method !== "chat.inventory") return;
+    b.open = true;
+    b.onRead = undefined;
+    throw Error("PRIVATE_TITLE");
+  };
+  const result = await handlers.action({ ...dest, op: "close" });
+  assert.ok(result.pendingClose);
+  const snapshot = await read();
+  assert.ok(events.includes("closeUnconfirmed"));
+  assert.deepEqual(snapshot.pendingCloses, []);
+  assert.equal(snapshot.projects[2].recent.length, 0);
+  assert.equal(target(snapshot.projects[2]).tab, dest.tab);
+  assert.equal(writes.length, 1);
+  const log = await handlers.diagnostics();
+  assert.match(log, /close unconfirmed/);
+  assert.doesNotMatch(log, /PRIVATE_TITLE|close confirmed/);
+});
+
+test("快速关闭尊重原生取消与拒绝，未接受的操作不启动后台确认", async t => {
+  const { start, handlers, b, read } = fixture(t);
+  b.tab = "agent-session:same";
+  const close = { ...target((await start()).projects[2]), op: "close" };
+  b.onRead = method => {
+    if (method === "session.tabs.close") throw Error("session_tab_close_canceled");
+  };
+  assert.deepEqual(await handlers.action(close), { ok: true, canceled: true });
+  await read();
+  b.onRead = undefined;
+  b.refuse = true;
+  assert.equal((await handlers.action(close)).ok, false);
+  assert.deepEqual((await read()).pendingCloses, []);
+  assert.doesNotMatch(await handlers.diagnostics(), /close accepted|close confirmed|close unconfirmed/);
 });
 
 test("只关闭、恢复目标服务器的会话，拒绝过期标签和跨主机混用", async t => {
@@ -566,7 +638,7 @@ test("诊断串联配对工作区、当前窗口、聊天和统计，不记录�
   b.stats = () => { throw Object.assign(Error("private-user secret-url"), { code: "sensitive-value" }); };
   await handlers.overview({ host: "runtime:b" });
   const log = await handlers.diagnostics();
-  assert.match(log, /Project Rail 0\.2\.7-beta\.4/);
+  assert.match(log, /Project Rail 0\.2\.7-beta\.5/);
   assert.match(log, /select.*remote[\s\S]*unmapped[\s\S]*worktree.activate.*ok[\s\S]*window.*match[\s\S]*session.tabs.activate.*ok[\s\S]*select.*ok.*ms/);
   assert.match(log, /plugins.invokeCommand.*failed/);
   assert.doesNotMatch(log, /private-user|secret-url|sensitive-value|runtime:b|rail-paired|same|shared|demo/);
@@ -728,8 +800,10 @@ test("过期快照回到实时校验，阻止已换会话的标签", async t => 
   const dest = target((await start()).projects[2]);
   t.mock.timers.tick(11000);
   b.session = "changed";
-  const result = await handlers.action({ ...dest, op: "select" });
-  assert.equal(result.ok, false);
+  for (const op of ["select", "close"]) {
+    const result = await handlers.action({ ...dest, op });
+    assert.equal(result.ok, false);
+  }
   assert.deepEqual(writes, []);
   assert.match(await handlers.diagnostics(), /chat.inventory/);
 });
@@ -803,4 +877,38 @@ test("原生工作区变化后丢弃旧的配对焦点，下次点击先核对�
   b.onOpen = () => { client.view = view; };
   assert.equal((await select()).ok, true);
   assert.deepEqual(writes.map(w => w[1]), ["session.tabs.activate", "worktree.activate", "session.tabs.activate"]);
+});
+
+test("同主机概览和聊天统计并发时只查询一次插件列表，过期和失败后重新发现", async () => {
+  let now = 0, fail = false;
+  const lists = [], commands = [];
+  const metrics = remoteMetrics(id => async (method, params) => {
+    if (method === "plugins.list") {
+      lists.push(id);
+      if (fail) throw Error("offline");
+      return [{ pluginKey: "local.project-rail", publisher: "local", status: "running",
+        commands: [{ id: "readRailMetrics" }] }];
+    }
+    if (method === "diagnostics.memory") return {};
+    commands.push([id, params.args.section]);
+    return { version: 1, overview: { usage: { today: 3 } }, chats: [], workspaces: [],
+      bots: { tokens: null, parts: [] } };
+  }, () => {}, () => now);
+  async function sample() {
+    const projects = ["runtime:a", "runtime:b"].map(host => ({ host, items: [] }));
+    metrics.apply(projects, { items: [] }, new Map(projects.map(p => [p.host, p.host])));
+    const overview = await metrics.overview("runtime:a");
+    await settle();
+    return overview;
+  }
+  assert.equal((await sample()).usage.today, 3);
+  assert.deepEqual(lists, ["a", "b"]);
+  assert.deepEqual(commands.sort(), [["a", "chats"], ["a", "overview"], ["b", "chats"]]);
+  now += 60000;
+  fail = true;
+  assert.equal((await sample()).notice, "noMetrics");
+  assert.deepEqual(lists, ["a", "b", "a", "b"]);
+  fail = false;
+  assert.equal((await metrics.overview("runtime:a")).usage.today, 3);
+  assert.equal(lists.length, 5);
 });

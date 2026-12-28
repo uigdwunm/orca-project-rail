@@ -272,6 +272,7 @@
   #lower .arrow {
     transform: rotate(90deg);
   }
+  .entry[inert] { opacity: .5; }
   .entry {
     width: 100%;
     border-radius: 7px;
@@ -1138,11 +1139,17 @@
   function flushPending() {
     if (pending && !busy && !reading && !drag) scheduleRefresh();
   }
+  let requestedClose;
   const closing = [];
   async function showClosed(data) {
     const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
     const folds = [];
-    for (const { project, rowId, session } of closing.splice(0)) {
+    for (const item of closing.splice(0)) {
+      const { project, rowId, session } = item;
+      if (data.pendingCloses?.includes(session)) {
+        closing.push(item);
+        continue;
+      }
       const group = data.bots?.key === project.key
         ? data.bots
         : data.projects.find(p => p.key === project.key);
@@ -1244,10 +1251,7 @@
       }
       showResponse(data.response);
       const version = JSON.stringify(data);
-      if (previous === version && !pendingReveal) {
-        closing.length = 0;
-        return;
-      }
+      if (previous === version && !pendingReveal && !closing.length) return;
       if (closing.length) {
         busy = true;
         try {
@@ -1560,6 +1564,8 @@
     return wrapper;
   }
   function updateRow(wrapper, t, project, workspace) {
+    const slotNode = t.taskParent ? wrapper : wrapper.firstElementChild;
+    slotNode.entry.inert = closing.some(item => item.session === t.sessionId);
     const name = t.name || tr("newChat");
     if (t.taskParent) {
       wrapper.classList.toggle("selected", active === t);
@@ -1861,7 +1867,8 @@
     if (busy) return;
     busy = true;
     const restoring = op === "restore";
-    let reveal;
+    let reveal, pendingClose;
+    if (op === "close") requestedClose = t.sessionId;
     const beforeNavigation = navigationVersion;
     const previousActive = active;
     if (op === "select") {
@@ -1886,8 +1893,10 @@
       if (!r.ok) throw Error(message(r.error));
       if (fromEdge && beforeNavigation === navigationVersion)
         reveal = { project: p.key, workspace: w.key, tab: r.tab };
-      if (r.closedSession)
-        closing.push({ project: p, rowId: keyOf(t), session: r.closedSession });
+      const session = r.closedSession ?? r.pendingClose;
+      if (session) closing.push({ project: p, rowId: keyOf(t), session });
+      pendingClose = r.pendingClose;
+      if (pendingClose) render();
       if (restoring) {
         expandGroup(p, w);
         recentBox.close();
@@ -1900,10 +1909,13 @@
       if (restoring && recentBox.open) $("#recent-message").textContent = e.message;
       else if (!$("#diagnostic").textContent) alertUser(e.message);
     } finally {
+      if (op === "close") requestedClose = undefined;
       if (restoring) for (const item of recentList.children) item.disabled = false;
       busy = false;
       if (reveal) requestReveal(reveal);
-      void refresh();
+      // Background verification posts hostsChanged when the snapshot is ready.
+      if (pendingClose) flushPending();
+      else void refresh();
     }
   }
   const chatMenu = $("#chat-menu");
@@ -2371,6 +2383,10 @@
     orca.plugin.on("layoutChanged", receiveLayout);
     orca.plugin.on("botsChanged", scheduleRefresh);
     orca.plugin.on("hostsChanged", scheduleRefresh);
+    orca.plugin.on("closeUnconfirmed", ({ session }) => {
+      if (session !== requestedClose && !closing.some(item => item.session === session)) return;
+      $("#diagnostic").textContent = message("未能确认关闭，请查看原生标签页");
+    });
     orca.plugin.on("revealChat", (target) => {
       requestReveal(target);
       void refresh();
