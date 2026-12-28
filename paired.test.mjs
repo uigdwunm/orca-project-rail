@@ -566,7 +566,7 @@ test("诊断串联配对工作区、当前窗口、聊天和统计，不记录�
   b.stats = () => { throw Object.assign(Error("private-user secret-url"), { code: "sensitive-value" }); };
   await handlers.overview({ host: "runtime:b" });
   const log = await handlers.diagnostics();
-  assert.match(log, /Project Rail 0\.2\.7-beta\.2/);
+  assert.match(log, /Project Rail 0\.2\.7-beta\.3/);
   assert.match(log, /select.*remote[\s\S]*unmapped[\s\S]*worktree.activate.*ok[\s\S]*window.*match[\s\S]*session.tabs.activate.*ok[\s\S]*select.*ok.*ms/);
   assert.match(log, /plugins.invokeCommand.*failed/);
   assert.doesNotMatch(log, /private-user|secret-url|sensitive-value|runtime:b|rail-paired|same|shared|demo/);
@@ -618,6 +618,27 @@ test("远程激活拒绝、错误标签和缺少回执都不能沿用旧高亮",
   assert.match(log, /reply tab=missing/);
   assert.match(log, /failure window=match/);
   assert.doesNotMatch(log, /PRIVATE|elsewhere|unrelated/);
+});
+
+test("配对关闭原生聊天时声明结构化会话能力，其他查询沿用 CLI 默认能力", async () => {
+  const { enablePairedChat } = await import("./paired-chat.mjs");
+  const transport = {
+    CLI_CLIENT_CAPABILITIES: ["cli"],
+    sendWebSocketRequest() { return this.CLI_CLIENT_CAPABILITIES; },
+  };
+  const gate = {
+    send({ method, transport }) { return transport.sendWebSocketRequest({}, method); },
+  };
+  const client = { getRemoteCompat: async () => gate };
+  enablePairedChat(client, () => ({
+    STRUCTURED_AGENT_SESSION_RUNTIME_CAPABILITY: "agent-session.structured.v1",
+    sendRemoteRuntimeRequestOnSocket: (...args) => args[7],
+    readRuntimeRpcStagedReply: reply => reply,
+  }));
+  const remote = await client.getRemoteCompat();
+  assert.deepEqual(await remote.send({ method: "session.tabs.close", transport }),
+    ["cli", "agent-session.structured.v1"]);
+  assert.deepEqual(await remote.send({ method: "worktree.ps", transport }), ["cli"]);
 });
 
 test("聊天传输保留预检、超时、取消与分段回复，不影响 CLI 的默认能力", async () => {

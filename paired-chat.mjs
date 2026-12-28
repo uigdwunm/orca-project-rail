@@ -1,9 +1,7 @@
-import { createRequire } from "node:module";
-
 // Orca 1.4.323 advertises structured chat support on agent.read but not on
-// session.tabs.activate. The host filters unsupported tabs before lookup.
+// session.tabs.activate or session.tabs.close. The host filters unsupported tabs before lookup.
 // Keep the CLI's pairing, preflight and response handling. Scope the extra
-// formats to the activation request, without changing shared CLI exports.
+// formats to activation and close requests, without changing shared CLI exports.
 export function chatTransport(base, load) {
   const { STRUCTURED_AGENT_SESSION_RUNTIME_CAPABILITY: chat,
     CLAUDE_STRUCTURED_AGENT_SESSION_RUNTIME_CAPABILITY: claude } =
@@ -38,10 +36,9 @@ export function chatTransport(base, load) {
   };
 }
 
-export function enablePairedChat(client, file) {
+export function enablePairedChat(client, load) {
   if (typeof client.getRemoteCompat !== "function") return;
   const original = client.getRemoteCompat.bind(client);
-  const load = createRequire(file);
   let configured;
   client.getRemoteCompat = async () => {
     const gate = await original();
@@ -49,7 +46,7 @@ export function enablePairedChat(client, file) {
       const send = gate.send.bind(gate);
       let transport;
       gate.send = args => {
-        if (args.method !== "session.tabs.activate") return send(args);
+        if (args.method !== "session.tabs.activate" && args.method !== "session.tabs.close") return send(args);
         transport ??= chatTransport(args.transport, load);
         return send({ ...args, transport });
       };

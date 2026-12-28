@@ -230,7 +230,7 @@ export function runtime(environment = null, execute = runCli) {
         if (environment !== null) storeMode ??= prepareRemoteStore(loadModule, paths.client);
         const { RuntimeClient } = loadModule(paths.client);
         client = new RuntimeClient(paths.profile, timeout, null, environment);
-        if (environment !== null) enablePairedChat(client, paths.client);
+        if (environment !== null) enablePairedChat(client, createRequire(paths.client));
       }
       result = (await client.call(method, params, options)).result;
     } catch (cause) {
