@@ -31,7 +31,7 @@ The sidebar uses Simplified Chinese when Orca’s UI language is Chinese and Eng
 
 The shortcuts replace Orca’s workspace history commands, including menu actions. Custom key bindings follow Orca settings. Chats in folded groups and discovered bot chats participate. Within each priority, the oldest state comes first. Missing times sort last. Ties follow sidebar order, wrapping from the current row. Unresolved chats can be selected again. With no candidate, the selection stays put.
 
-The rail reveals the target and temporarily expands its ancestors. Normal refreshes preserve your scroll position. Back history lives in worker memory and resets on reload. Manual switches between samples or while the panel is hidden can be missed.
+After a successful shortcut or a click on a pinned chat, the rail temporarily expands the project and workspace and scrolls the project heading below the overview and pinned rows. If space is tight, the selected chat takes priority. Regular list clicks and background refreshes do not trigger this scroll. Back history lives in worker memory and resets on reload. Manual switches between samples or while the panel is hidden can be missed.
 
 After cancellation or 1.7 seconds including queue time, the plugin stops issuing new navigation requests. Requests already sent to Orca can still complete. Orca may run its original command if the plugin fails or takes over two seconds.
 
@@ -47,7 +47,7 @@ Remote projects show their host name, initially the host ID until the background
 
 ### Layout and recovery
 
-Manual order and folds sync across panels sharing a worker. New chats, shortcut navigation, and restoration can temporarily expand groups in the current panel. Manual changes override those temporary reveals. Reloading clears temporary reveals, expanded lists, and subagent expansion.
+Manual order and folds sync across panels sharing a worker. New chats, shortcuts, pinned chat clicks, and restoration can temporarily expand groups in the current panel. Manual changes override those temporary reveals. Reloading clears temporary reveals, expanded lists, and subagent expansion.
 
 A partial workspace list preserves missing items. If storage reads are slow, you can use the default layout immediately. When the saved layout arrives, the worker reapplies valid changes. Persistent storage errors produce a warning and automatic retries. Quitting before a save succeeds can lose unsaved changes.
 

@@ -1181,6 +1181,13 @@
     await Promise.allSettled(folds);
   }
   let pendingReveal, navigationVersion = 0;
+  function requestReveal(target) {
+    if (document.hidden) return;
+    navigationVersion++;
+    pendingReveal = target;
+    previous = "";
+    revealChat();
+  }
   function revealChat() {
     if (!pendingReveal || document.hidden || busy || drag) return;
     const { project, workspace, tab } = pendingReveal;
@@ -1196,15 +1203,17 @@
     expandGroup(p, w);
     render();
     const selected = tree.querySelector(".chat-slot.selected");
-    const card = selected.closest("article").getBoundingClientRect();
-    const top = $(".rail-top").getBoundingClientRect().bottom + 8;
+    const card = selected.closest("article");
+    const top = railTop.getBoundingClientRect().bottom + 8;
     const overflow = selected.getBoundingClientRect().bottom - innerHeight + 8;
-    window.scrollBy(0, Math.max(card.top - top, overflow));
+    window.scrollBy(0, Math.max(card.getBoundingClientRect().top - top, overflow));
     syncEdges();
-    const rect = selected.getBoundingClientRect();
-    const above = rect.top - top - upper.offsetHeight;
-    const below = rect.bottom + lower.offsetHeight + 8 - innerHeight;
-    if (above < 0 || below > 0) window.scrollBy(0, above < 0 ? above : below);
+    // The first scroll changes which rows are pinned. Fit the project below
+    // the new stack unless that would push the target past the bottom stack.
+    const align = card.getBoundingClientRect().top - top - upper.offsetHeight;
+    const fit = selected.getBoundingClientRect().bottom + lower.offsetHeight + 8 - innerHeight;
+    window.scrollBy(0, Math.max(align, fit));
+    syncEdges();
   }
   async function refresh() {
     clearTimeout(eventTimer);
@@ -1848,10 +1857,11 @@
     if (e.clientX < rect.left || e.clientX > rect.right || e.clientY < rect.top || e.clientY > rect.bottom)
       recentBox.close();
   };
-  async function action(op, p, w, t) {
+  async function action(op, p, w, t, fromEdge = false) {
     if (busy) return;
     busy = true;
     const restoring = op === "restore";
+    let reveal;
     const beforeNavigation = navigationVersion;
     const previousActive = active;
     if (op === "select") {
@@ -1874,6 +1884,8 @@
       });
       if (r.diagnostic && !restoring) $("#diagnostic").textContent = message(r.error);
       if (!r.ok) throw Error(message(r.error));
+      if (fromEdge && beforeNavigation === navigationVersion)
+        reveal = { project: p.key, workspace: w.key, tab: r.tab };
       if (r.closedSession)
         closing.push({ project: p, rowId: keyOf(t), session: r.closedSession });
       if (restoring) {
@@ -1890,6 +1902,7 @@
     } finally {
       if (restoring) for (const item of recentList.children) item.disabled = false;
       busy = false;
+      if (reveal) requestReveal(reveal);
       void refresh();
     }
   }
@@ -1947,7 +1960,7 @@
       case "workspace":
         return action("open", p, w);
       case "select":
-        return action("select", p, w, t);
+        return action("select", p, w, t, !!b.closest(".edge"));
       case "dismiss":
       case "close":
         chatMenu.hidePopover();
@@ -2359,11 +2372,7 @@
     orca.plugin.on("botsChanged", scheduleRefresh);
     orca.plugin.on("hostsChanged", scheduleRefresh);
     orca.plugin.on("revealChat", (target) => {
-      if (document.hidden) return;
-      navigationVersion++;
-      pendingReveal = target;
-      previous = "";
-      revealChat();
+      requestReveal(target);
       void refresh();
     });
     orca.on("agent.status.changed", onAgentStatus);

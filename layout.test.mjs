@@ -73,6 +73,21 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
       querySelector: () => element, closest: () => element,
       getBoundingClientRect: () => ({ top: 10, height: 20, bottom: 30 }), offsetHeight: 0,
     };
+    let scrollY = 0;
+    const viewport = { projectTop: 800, rowOffset: 81, upper: 0, lower: 0 };
+    const card = { getBoundingClientRect: () => ({ top: viewport.projectTop - scrollY }) };
+    const slot = {
+      closest: () => card,
+      getBoundingClientRect() {
+        const top = card.getBoundingClientRect().top + viewport.rowOffset;
+        return { top, bottom: top + 52 };
+      },
+    };
+    const nodes = {
+      "#tree": { ...element, querySelector: selector => selector === ".chat-slot.selected" ? slot : element },
+      "#upper": { ...element, get offsetHeight() { return viewport.upper; } },
+      "#lower": { ...element, get offsetHeight() { return viewport.lower; } },
+    };
     const api = runInNewContext(script.replace("void init();", `
       render = () => {};
       showResponse = () => {};
@@ -98,10 +113,10 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
       document: {
         documentElement: {}, querySelectorAll: () => [],
         body: { ...element, append() {} },
-        querySelector: () => element,
+        querySelector: selector => nodes[selector] ?? element,
         addEventListener(name, fn) { if (name === "click") click = fn; },
       },
-      window: { addEventListener() {}, scrollBy() {} },
+      window: { addEventListener() {}, scrollBy(_, dy) { scrollY = Math.max(0, scrollY + dy); } },
       ResizeObserver: class { observe() {} },
       orca: {
         locale: "zh-CN",
@@ -145,6 +160,13 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
         await api.restore();
         await api.settled();
         await Promise.allSettled([response]);
+      },
+      viewport, get scrollY() { return scrollY; },
+      async select(key, edge) {
+        const button = { dataset: { act: "select", id: api.chatId(key) },
+          closest: selector => selector === ".edge" && edge ? nodes[edge] : null };
+        await click({ target: { closest: () => button } });
+        await api.settled();
       },
       async reveal(target) {
         listeners.revealChat(target);
@@ -329,6 +351,42 @@ test("主机重连后标签暂缺或更换 ID 不展开旧对话，新增会话�
   await p.show(["a", "b"], true, true, { tabId: "reconnected" });
   assert.deepEqual(p.displayed(), [false, false, ["a", false], ["b", false]]);
   await p.dispose();
+});
+
+test("快捷键定位避开顶部贴边区，长项目优先显示完整对话，刷新不重复定位", async t => {
+  const p = panel();
+  t.after(p.dispose);
+  await p.show(["a"], true);
+  await p.init();
+  const target = { project: "p", workspace: "a", tab: "a" };
+  Object.assign(p.viewport, { upper: 156, lower: 104 });
+  await p.reveal(target);
+  assert.equal(p.viewport.projectTop - p.scrollY, 30 + 156 + 8);
+  const before = p.scrollY;
+  p.viewport.rowOffset = 700;
+  await p.refresh();
+  assert.equal(p.scrollY, before);
+  await p.reveal(target);
+  assert.equal(p.viewport.projectTop + 700 + 52 - p.scrollY, 500 - 104 - 8);
+});
+
+test("仅成功的上下贴边点击定位项目，普通点击和失败保持原位", async t => {
+  const p = panel();
+  t.after(p.dispose);
+  await p.show(["a", "b"], true);
+  await p.init();
+  const request = p.channel.request;
+  p.channel.request = (name, input) => name === "action" ? { ok: false, error: "failed" } : request(name, input);
+  await p.select("a", "#lower");
+  assert.equal(p.scrollY, 0);
+  p.channel.request = request;
+  await p.select("a", "#lower");
+  assert.equal(p.viewport.projectTop - p.scrollY, 38);
+  p.viewport.projectTop = 200;
+  await p.select("b");
+  assert.equal(p.scrollY, 762);
+  await p.select("a", "#upper");
+  assert.equal(p.viewport.projectTop - p.scrollY, 38);
 });
 
 test("定位项目后跳到 Bots，两处均保持临时展开，重载均恢复折叠", async () => {
