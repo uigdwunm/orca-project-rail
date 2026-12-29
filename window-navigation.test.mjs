@@ -23,9 +23,16 @@ function setup(t) {
   const call = async (method, params) => {
     calls.push(method);
     if (method === "repo.list") return { repos: [{ id: "p" }] };
-    if (method === "worktree.ps") return { worktrees: [{ repoId: "p", worktreeId: "w", isActive: true, agents: [] }] };
+    if (method === "worktree.ps") {
+      if (listed.worktreesReady) await listed.worktreesReady;
+      return { worktrees: [{ repoId: "p", worktreeId: "w", isActive: true, agents: [] }] };
+    }
     if (method === "chat.inventory" || method === "session.tabs.listAll") return { snapshots: [structuredClone(frame)] };
-    if (method === "client.windows") return structuredClone({ windows: listed.windows, ownerByWorkspace: listed.ownerByWorkspace });
+    if (method === "client.windows") {
+      listed.onList?.();
+      return structuredClone({ windows: listed.windows, ownerByWorkspace: listed.ownerByWorkspace });
+    }
+    if (method === "chat.acknowledgements") return listed.readAcknowledgements();
     if (method === "client.workspace") return ws;
     if (method === "client.focusWindow") {
       writes.push("focus " + params.windowKey);
@@ -60,6 +67,48 @@ function setup(t) {
   const select = () => handlers.action({ op: "select", project: "p", workspace: "w", tab: tabs[1].id });
   return { handlers, writes, calls, select, main, other, listed, frame, ws };
 }
+
+test("同区单窗口刷新、点击和前进分别读取 1、2、2 次窗口，激活后仍确认工作区", async t => {
+  const { handlers, calls, writes, select, listed, frame } = setup(t);
+  listed.windows.pop();
+  const steps = () => calls.splice(0).filter(m => m.startsWith("client.") || m === "session.tabs.activate");
+  await handlers.snapshot();
+  assert.deepEqual(steps(), ["client.windows"]);
+  assert.equal((await select()).ok, true);
+  assert.deepEqual(steps(), ["client.windows", "session.tabs.activate", "client.workspace"]);
+  frame.activeTabId = frame.tabs[0].id;
+  assert.equal(await handlers.nextUnread(), "Chat switched");
+  assert.deepEqual(steps(), ["client.windows", "session.tabs.activate", "client.workspace"]);
+  assert.deepEqual(writes, ["activate agent-session:b", "activate agent-session:b"]);
+});
+
+test("窗口列表先返回，工作区读取期间出现归属冲突时快捷键停止切换", async t => {
+  const { handlers, writes, listed, other } = setup(t);
+  listed.windows.pop();
+  await handlers.snapshot();
+  const windowsRead = Promise.withResolvers(), worktrees = Promise.withResolvers();
+  listed.onList = windowsRead.resolve;
+  listed.worktreesReady = worktrees.promise;
+  const next = handlers.nextUnread();
+  await windowsRead.promise;
+  listed.windows.push(other, { ...other, windowKey: "third" });
+  worktrees.resolve();
+  await assert.rejects(next, /归属已变更/);
+  assert.deepEqual(writes, []);
+});
+
+test("快捷键等待读取已读状态期间标签被拖出时，按新归属聚焦后才激活", async t => {
+  const { handlers, writes, frame, listed, other } = setup(t);
+  listed.windows.pop();
+  await handlers.snapshot();
+  frame.tabs[0].chatStatus.state = "done";
+  listed.readAcknowledgements = async () => {
+    listed.windows.push(other);
+    return new Map();
+  };
+  assert.equal(await handlers.nextUnread(), "Chat switched");
+  assert.deepEqual(writes, ["focus other", "activate agent-session:b"]);
+});
 
 test("同工作区拖出的标签先聚焦所属窗口，快捷键返回原窗口，不移动标签", async t => {
   const { handlers, writes } = setup(t);

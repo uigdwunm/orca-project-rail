@@ -49,16 +49,27 @@ function focused(list) {
   return matches.length === 1 ? matches[0] : null;
 }
 
+function isMainOnly(list) {
+  return list.windows.length === 1 && list.windows[0].windowKey === "main" && list.windows[0].live;
+}
+
 export function windowNavigation(call) {
-  async function currentView() {
+  async function currentView(onMainOnly) {
     // Passive refresh must keep working on Orca versions without window.list.
-    const list = await call("client.windows").catch(() => null);
-    if (!list || list.windows.length < 2) return;
+    let list;
+    try {
+      list = await call("client.windows");
+    } catch {
+      return;
+    }
+    if (!list) return;
+    if (isMainOnly(list)) onMainOnly?.();
+    if (list.windows.length < 2) return;
     const view = focused(list)?.view;
     if (view?.activeWorkspace) return view;
   }
 
-  async function route(target, { stopped, log, signal }) {
+  async function route(target, { stopped, log, signal, mainOnly }) {
     function check() {
       signal?.throwIfAborted();
       const reason = stopped?.();
@@ -70,9 +81,9 @@ export function windowNavigation(call) {
       check();
       return list;
     }
+    if (mainOnly) return check();
     const list = await read();
-    if (list.windows.length === 1 && list.windows[0].windowKey === "main" && list.windows[0].live)
-      return;
+    if (isMainOnly(list)) return;
     const split = target.tabId && list.windows.some(w =>
       w.claims?.some(c => c.kind === "group" && sameWorkspace(c, target)));
     async function readGroup() {
