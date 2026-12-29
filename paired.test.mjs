@@ -136,10 +136,10 @@ test("配对服务器同 ID 隔离，快捷键跨主机切换和回退", async t
   assert.equal(writes.at(-1)[0], "local");
 });
 
-function taskStats(activeTasks) {
+function taskStats(activeTasks, started = 10) {
   const counters = { tokens: null, parts: [] };
   return { version: 1, bots: counters, workspaces: [],
-    chats: [{ workspace: "w", session: "same", started: 10, activeTasks, agents: [], ...counters }] };
+    chats: [{ workspace: "w", session: "same", started, activeTasks, agents: [], ...counters }] };
 }
 
 test("配对主对话已读但仍有派发任务，快捷键按侧栏状态跨主机跳转并回到本机同 ID 会话", async t => {
@@ -176,6 +176,15 @@ test("配对主对话保留阶段回复未读标记，快捷键优先选择正�
   assert.deepEqual([parent.state, parent.unread], ["run", true]);
   assert.equal(await handlers.nextUnread(), "Chat switched");
   assert.equal(client.current, "identity:b");
+});
+
+test("配对统计和原生对话都缺少回合时间时，侧栏和快捷键保留已读状态", async t => {
+  const { start, read, a, b, handlers } = fixture(t);
+  Object.assign(a, { state: "done", unread: false, stats: () => taskStats(1, null) });
+  b.state = "idle";
+  await start();
+  const parent = (await read()).projects[1].items[0].items[0];
+  assert.deepEqual([parent.state, await handlers.nextUnread()], ["read", "No eligible chat"]);
 });
 
 for (const reason of ["回合变化", "任务结束", "缓存过期"]) {

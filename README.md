@@ -31,6 +31,8 @@ The sidebar uses Simplified Chinese when Orca’s UI language is Chinese and Eng
 
 The shortcuts replace Orca’s workspace history commands, including menu actions. Custom key bindings follow Orca settings. Chats in folded groups and discovered bot chats participate. Within each priority, the oldest state comes first. Missing times sort last. Ties follow sidebar order, wrapping from the current row. Unresolved chats can be selected again. With no candidate, the selection stays put.
 
+If a chat’s directly dispatched tasks are still running after a reply, the forward shortcut treats the chat as working and preserves the reply’s read or unread status. Each shortcut checks local task assignments. For paired hosts, shortcuts use cached task counts only if the sample is less than 10 seconds old and its turn start time matches a valid start time on the chat. Otherwise they use Orca’s native state. Shortcuts never request or wait for remote statistics.
+
 Failed and interrupted turns appear in red. An unknown outcome appears in amber. These three outcomes share one priority and stay pinned even after you view them. Cancelled and superseded turns have gray icons, pin only while selected and are skipped by the forward shortcut. Hover over an icon to see the outcome.
 
 After a successful shortcut or a click on a pinned chat, the rail temporarily expands the project and workspace and scrolls the project heading below the overview and pinned rows. If space is tight, the selected chat takes priority. Regular list clicks and background refreshes do not trigger this scroll. Back history lives in worker memory and resets on reload. Manual switches between samples or while the panel is hidden can be missed.
