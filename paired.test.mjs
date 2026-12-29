@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as settle } from "node:timers/promises";
 import { register, runtime } from "./worker.mjs";
+import { windowNavigation } from "./window-navigation.mjs";
 import { remoteMetrics } from "./metrics.mjs";
 
 function fixture(t) {
@@ -19,6 +20,7 @@ function fixture(t) {
         return client.view;
       }
       m.onRead?.(method);
+      if (method === "client.windows") return { windows: [{ windowKey: "main", live: true }] };
       if (method === "chat.inventory" && m.inventoryGate) await m.inventoryGate;
       if (m.wait) await m.wait;
       if (method === "plugins.list") return m.stats ? [{
@@ -35,13 +37,16 @@ function fixture(t) {
       const workspace = m.bot ? "folder:home" : m.workspace ?? "w";
       if (method === "worktree.ps") return {
         worktrees: [{ worktreeId: workspace, repoId: m.repoId ?? "p",
-          ...(m.bot && { botHome: true, bot: "日报" }), path: "/shared", isActive: m.active, agents: [] }],
+          ...(m.bot && { botHome: true, bot: "日报" }), path: "/shared", isActive: m.active,
+          agents: m.unread == null ? [] : [{
+            paneKey: "structured-agent-session-" + m.session + ":0", activity: { unread: m.unread },
+          }] }],
         hostScope: { omittedHostIds: id === "local" ? ["runtime:a%2F1", "runtime:b"] : [] },
       };
       if (method === "chat.inventory") return { snapshots: m.missing ? [] : [{
         worktree: workspace, activeTabId: m.open ? (m.tab ?? "tab") : null,
         tabs: m.open ? [{ type: "agent-session", id: m.tab ?? "tab", sessionId: m.session,
-          title: id, chatStatus: { state: m.state } }] : [],
+          title: id, chatStatus: { state: m.state, stateStartedAt: m.started } }] : [],
       }] };
       if (method === "chat.acknowledgements") return new Map();
       writes.push([id, method, params]);
@@ -94,6 +99,7 @@ function fixture(t) {
   }, local.call, null, null, {
     getHosts: async () => [a, b].map(({ id }) => ({ kind: "environment", id, name: id })),
     connect: id => machines.get(id).call,
+    windows: windowNavigation(local.call),
   });
   t.after(dispose);
   async function read(input) {
@@ -128,6 +134,85 @@ test("配对服务器同 ID 隔离，快捷键跨主机切换和回退", async t
   assert.deepEqual((await read()).projects.map(p => p.items[0].items[0].active), [false, true, false]);
   assert.equal(await handlers.previousChat(), "Chat switched");
   assert.equal(writes.at(-1)[0], "local");
+});
+
+function taskStats(activeTasks) {
+  const counters = { tokens: null, parts: [] };
+  return { version: 1, bots: counters, workspaces: [],
+    chats: [{ workspace: "w", session: "same", started: 10, activeTasks, agents: [], ...counters }] };
+}
+
+test("配对主对话已读但仍有派发任务，快捷键按侧栏状态定位跨主机同 ID 会话", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 100000 });
+  const { start, read, a, b, handlers, client } = fixture(t);
+  for (const m of [a, b]) Object.assign(m, { state: "done", started: 10, unread: false });
+  b.stats = () => taskStats(1);
+  await start();
+  const { projects } = await read();
+  const [other, parent] = projects.slice(1).map(p => p.items[0].items[0]);
+  assert.equal(other.state, "read");
+  assert.deepEqual([parent.state, parent.unread, parent.activeTasks], ["run", false, 1]);
+  // Panels would refresh at this age, but the current sample is still usable.
+  t.mock.timers.tick(5000);
+  const calls = [];
+  a.onRead = b.onRead = method => calls.push(method);
+  const result = await handlers.nextUnread();
+  assert.deepEqual(calls.filter(method => method.startsWith("plugins.")), []);
+  assert.equal(result, "Chat switched");
+  assert.equal(client.current, "identity:b");
+});
+
+test("配对主对话保留阶段回复未读标记，快捷键优先选择正常完成的未读对话", async t => {
+  const { start, read, a, b, handlers, client } = fixture(t);
+  Object.assign(a, { state: "done", started: 10, unread: true, stats: () => taskStats(1) });
+  Object.assign(b, { state: "done", started: 20, unread: true });
+  await start();
+  const parent = (await read()).projects[1].items[0].items[0];
+  assert.deepEqual([parent.state, parent.unread], ["run", true]);
+  assert.equal(await handlers.nextUnread(), "Chat switched");
+  assert.equal(client.current, "identity:b");
+});
+
+for (const reason of ["回合变化", "任务结束", "缓存过期"]) {
+  test("配对主对话" + reason + "后，快捷键不沿用旧任务", async t => {
+    t.mock.timers.enable({ apis: ["Date"], now: 100000 });
+    const { start, read, a, b, handlers } = fixture(t);
+    Object.assign(a, { state: "done", started: 10, unread: false, stats: () => taskStats(1) });
+    b.state = "idle";
+    await start();
+    assert.equal((await read()).projects[1].items[0].items[0].state, "run");
+    t.mock.timers.tick(reason === "缓存过期" ? 10000 : 5000);
+    if (reason === "回合变化") a.started = 20;
+    if (reason === "任务结束") {
+      a.stats = () => taskStats(0);
+      await read();
+      assert.equal((await read()).projects[1].items[0].items[0].state, "read");
+    }
+    const calls = [];
+    a.onRead = method => calls.push(method);
+    assert.equal(await handlers.nextUnread(), "No eligible chat");
+    assert.deepEqual(calls.filter(method => method.startsWith("plugins.")), []);
+  });
+}
+
+test("一台配对主机离线且另一台统计尚未返回，快捷键直接选择原生工作中对话", async t => {
+  const { start, a, b, handlers, client } = fixture(t);
+  const pending = Promise.withResolvers();
+  a.offline = true;
+  let requests = 0;
+  b.stats = () => {
+    requests++;
+    return pending.promise;
+  };
+  try {
+    await start();
+    assert.equal(requests, 1);
+    assert.equal(await handlers.nextUnread(), "Chat switched");
+    assert.equal(client.current, "identity:b");
+    assert.equal(requests, 1);
+  } finally {
+    pending.resolve(taskStats(0));
+  }
 });
 
 test("配对会话型标签直接关闭，复核与刷新共用清单且不阻塞下一次操作", async t => {

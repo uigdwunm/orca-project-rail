@@ -43,6 +43,15 @@ export function metricsCommand(overview, read) {
 }
 
 const count = n => Number.isSafeInteger(n) && n >= 0;
+
+// A completed reply keeps its read mark while its dispatched tasks run.
+export function applyActiveTasks(row, activeTasks) {
+  if (activeTasks && count(activeTasks) && (row.state === "read" || row.state === "new")) {
+    row.activeTasks = activeTasks;
+    row.state = "run";
+  }
+}
+
 function validParts(parts) {
   return Array.isArray(parts) && parts.every(p => count(p?.tokens) &&
     typeof p.provider === "string" && (p.model == null || typeof p.model === "string"));
@@ -161,13 +170,14 @@ export function remoteMetrics(connect, changed, now = Date.now) {
     }
   }
 
-  function apply(projects, bots, names) {
+  function apply(projects, bots, names, { navigation = false } = {}) {
     let partial = false;
     const seen = new Set();
     function metrics(host) {
       if (!host?.startsWith("runtime:") || !names.has(host)) return;
-      const s = server(host);
-      if (!s.pending && (s.updated == null || now() - s.updated >= 4500)) {
+      const s = navigation ? servers.get(host) : server(host);
+      if (!s) return;
+      if (!navigation && !s.pending && (s.updated == null || now() - s.updated >= 4500)) {
         s.pending = true;
         void refresh(s);
       }
@@ -177,18 +187,17 @@ export function remoteMetrics(connect, changed, now = Date.now) {
     function chat(data, workspace, row) {
       const t = data.chats.get(JSON.stringify([workspace, row.nativeSession ?? row.sessionId]));
       if (!t) return;
+      const sameTurn = t.started === row.stateStartedAt;
+      if (sameTurn) applyActiveTasks(row, t.activeTasks);
+      if (navigation) return;
       Object.assign(row, counters(t));
       if (t.agents.length) {
-        if (t.started === row.stateStartedAt && !row.agents?.some(a => a.state === "unverifiable"))
+        if (sameTurn && !row.agents?.some(a => a.state === "unverifiable"))
           row.agents = t.agents.concat(t.unmetered ?? []);
         else if (!row.agents?.length)
           row.agents = t.agents.filter(a => a.state === "open" || a.state === "closed");
       }
-      if (t.started !== row.stateStartedAt) return;
-      if (count(t.activeTasks) && t.activeTasks && ["read", "new"].includes(row.state)) {
-        row.activeTasks = t.activeTasks;
-        row.state = "run";
-      }
+      if (!sameTurn) return;
       if (t.response && (t.state === row.state || (["read", "new"].includes(t.state) &&
           ["read", "new"].includes(row.state)))) {
         const { probeSince, ...response } = t.response;
@@ -198,11 +207,13 @@ export function remoteMetrics(connect, changed, now = Date.now) {
     for (const p of projects) {
       const data = metrics(p.host);
       if (!data) continue;
-      p.tokens = null;
-      p.parts = [];
+      if (!navigation) {
+        p.tokens = null;
+        p.parts = [];
+      }
       for (const w of p.items) {
         const id = w.nativeWorkspace ?? w.key;
-        const total = data.workspaces.get(id);
+        const total = !navigation && data.workspaces.get(id);
         if (total) {
           Object.assign(w, total);
           for (const part of total.parts) addUsage(p, part, part.tokens);
@@ -214,7 +225,7 @@ export function remoteMetrics(connect, changed, now = Date.now) {
       const data = metrics(t.remoteHost);
       if (!data) continue;
       chat(data, t.nativeWorkspace ?? t.workspace, t);
-      if (seen.has(t.remoteHost)) continue;
+      if (navigation || seen.has(t.remoteHost)) continue;
       seen.add(t.remoteHost);
       for (const part of data.bots.parts) addUsage(bots, part, part.tokens);
     }
