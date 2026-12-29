@@ -4,7 +4,7 @@ import { register, runtime } from "./worker.mjs";
 import { windowNavigation } from "./window-navigation.mjs";
 
 function setup(t) {
-  const handlers = {}, writes = [];
+  const handlers = {}, writes = [], calls = [];
   const ws = { hostId: "local", workspaceKey: "w" };
   const main = { windowKey: "main", kind: "main", live: true, focused: true, claims: [],
     view: { activeWorkspace: ws } };
@@ -21,6 +21,7 @@ function setup(t) {
     { id: "second", tabOrder: [tabs[1].id], activeTabId: tabs[1].id },
   ] };
   const call = async (method, params) => {
+    calls.push(method);
     if (method === "repo.list") return { repos: [{ id: "p" }] };
     if (method === "worktree.ps") return { worktrees: [{ repoId: "p", worktreeId: "w", isActive: true, agents: [] }] };
     if (method === "chat.inventory" || method === "session.tabs.listAll") return { snapshots: [structuredClone(frame)] };
@@ -57,7 +58,7 @@ function setup(t) {
   }, call, null, null, { windows: windowNavigation(call) });
   t.after(dispose);
   const select = () => handlers.action({ op: "select", project: "p", workspace: "w", tab: tabs[1].id });
-  return { handlers, writes, select, main, other, listed, frame, ws };
+  return { handlers, writes, calls, select, main, other, listed, frame, ws };
 }
 
 test("同工作区拖出的标签先聚焦所属窗口，快捷键返回原窗口，不移动标签", async t => {
@@ -148,11 +149,13 @@ test("单窗口沿用原流程；目标聚焦未生效时不能继续激活聊�
 });
 
 test("关闭不聚焦，恢复按新的窗口归属选中对话并去掉历史项", async t => {
-  const { handlers, writes, main, other } = setup(t);
+  const { handlers, writes, calls, main, other } = setup(t);
   const target = { project: "p", workspace: "w" };
   await handlers.snapshot();
+  calls.length = 0;
   const result = await handlers.action({ ...target, op: "close", tab: "agent-session:b" });
   assert.equal(result.ok, true);
+  assert.deepEqual(calls, ["session.tabs.close", "chat.inventory"]);
   assert.deepEqual(writes, ["close agent-session:b"]);
   const recent = async () => (await handlers.snapshot()).projects[0].recent.map(r => r.session);
   assert.deepEqual(await recent(), ["b"]);

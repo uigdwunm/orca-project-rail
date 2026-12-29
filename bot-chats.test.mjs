@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { register, runtime } from "./worker.mjs";
+import { windowNavigation } from "./window-navigation.mjs";
 
 test("公开 CLI 按 Bot ID 查询未关闭对话，只保留发现所需字段", async () => {
   const row = { id: "chat", title: "日报", lastActivityAt: 123, home: false, closed: false };
@@ -60,6 +61,7 @@ function setup(plugins = [{ pluginKey: "local.project-rail", publisher: "local",
     calls.push(method);
     switch (method) {
       case "repo.list": return { repos: [] };
+      case "client.windows": return { windows: [{ windowKey: "main", live: true, focused: true }] };
       case "worktree.ps": return { worktrees: [{ worktreeId: workspace, bot: "A", botHome: true, agents, isActive: true }] };
       case "chat.inventory": return { snapshots: [frame] };
       case "bots.list": return { bots: [{ id: "owner", name: "A" }] };
@@ -93,7 +95,7 @@ function setup(plugins = [{ pluginKey: "local.project-rail", publisher: "local",
     }, async (method, args) => {
       if (openError && method === "plugins.open") throw openError;
       return call(method, args);
-    }, async () => []);
+    }, async () => [], null, { windows: windowNavigation(call) });
     // Drive the same poll/event -> notification -> cache-only redraw as the panel.
     const snapshot = async (input = { poll: true }) => {
       changed = false;
@@ -140,7 +142,9 @@ test("恢复显示补漏，关闭后台行不打开或中止任务，迟到的�
   await h.snapshot();
   chats.push(chat("new"));
   const [row] = (await h.snapshot({ resume: true })).bots.items;
+  const before = calls.length;
   assert.equal((await h.action(action(row, "dismiss"))).closedSession, "new");
+  assert.deepEqual(calls.slice(before), ["chat.inventory"]);
   const result = (await h.snapshot(event("done"))).bots;
   assert.deepEqual(result.items, []);
   assert.equal(result.recent[0].session, "new");
