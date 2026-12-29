@@ -6,7 +6,7 @@ import { register, runtime } from "./worker.mjs";
 import { windowNavigation } from "./window-navigation.mjs";
 import { remoteMetrics } from "./metrics.mjs";
 
-function fixture(t) {
+function fixture(t, loadTasks = null) {
   const handlers = {}, writes = [];
   const handle = (key, fn) => handlers[key] = fn;
   const machines = new Map();
@@ -21,7 +21,7 @@ function fixture(t) {
         return client.view;
       }
       m.onRead?.(method);
-      if (method === "client.windows") return { windows: [{ windowKey: "main", live: true }] };
+      if (method === "client.windows") return { windows: client.windows ?? [{ windowKey: "main", live: true }] };
       if (method === "chat.inventory" && m.inventoryGate) await m.inventoryGate;
       if (m.wait) await m.wait;
       if (method === "plugins.list") return m.stats ? [{
@@ -97,7 +97,7 @@ function fixture(t) {
     host: client,
     panels: { handle, post: (name, data) => client.onPost?.(name, data) }, commands: { register: handle },
     storage: { async get() {}, async set() {} },
-  }, local.call, null, null, {
+  }, local.call, null, loadTasks, {
     getHosts: async () => [a, b].map(({ id }) => ({ kind: "environment", id, name: id })),
     connect: id => machines.get(id).call,
     windows: windowNavigation(local.call),
@@ -135,6 +135,55 @@ test("配对服务器同 ID 隔离，快捷键跨主机切换和回退", async t
   assert.deepEqual((await read()).projects.map(p => p.items[0].items[0].active), [false, true, false]);
   assert.equal(await handlers.previousChat(), "Chat switched");
   assert.equal(writes.at(-1)[0], "local");
+});
+
+test("手动聚焦配对弹窗时，按客户端标签识别当前对话并跳过同一条", async t => {
+  const { start, read, handlers, b, client, writes } = fixture(t);
+  b.state = "idle";
+  const view = { activeWorkspace: { hostId: "runtime:a%2F1", workspaceKey: "w" },
+    split: { activeTabId: "structured-agent-session-same" } };
+  client.windows = [{ windowKey: "main", live: true }, { windowKey: "pop", live: true, focused: true, view }];
+  const active = data => data.projects.map(p => p.items[0].items[0].active);
+  assert.deepEqual(active(await start()), [false, true, false]);
+  assert.equal(await handlers.nextUnread(), "No eligible chat");
+  assert.deepEqual(writes, []);
+  view.split.activeTabId = "other";
+  assert.deepEqual(active(await read()), [false, false, false]);
+  delete view.split;
+  assert.deepEqual(active(await read()), [false, true, false]);
+  view.activeWorkspace.hostId = "local";
+  assert.deepEqual(active(await read()), [true, false, false]);
+});
+
+test("配对统计只转发独立子任务标记，侧栏和快捷键按主机隔离", async t => {
+  t.mock.timers.enable({ apis: ["Date"], now: 100000 });
+  const source = fixture(t, async () => ({ parents: new Map([["same", "parent"]]), counts: new Map() }));
+  const { start, read, a, handlers, client } = fixture(t);
+  a.stats = section => source.handlers.readRailMetrics({ section });
+  await start();
+  const { projects } = await read();
+  assert.deepEqual(projects.map(p => p.items[0].items[0].taskParent), [undefined, true, undefined]);
+  const calls = [];
+  a.onRead = method => calls.push(method);
+  assert.equal(await handlers.nextUnread(), "Chat switched");
+  assert.equal(client.current, "identity:b");
+  assert.deepEqual(calls.filter(method => method.startsWith("plugins.")), []);
+  t.mock.timers.tick(10000);
+  assert.equal(await handlers.nextUnread(), "Chat switched");
+  assert.equal(client.current, "identity:a");
+});
+
+test("配对独立子任务不显示未读，只接受布尔标记", async t => {
+  const { start, read, a, b } = fixture(t);
+  for (const m of [a, b]) {
+    const data = taskStats(0);
+    data.chats[0].taskParent = m === a ? true : "parent";
+    Object.assign(m, { state: "done", unread: true, stats: () => data });
+  }
+  await start();
+  const [child, other] = (await read()).projects.slice(1).map(p => p.items[0].items[0]);
+  assert.deepEqual([child.taskParent, child.state, child.unread], [true, "read", false]);
+  assert.deepEqual([other.taskParent, other.state, other.unread], [undefined, "new", true]);
 });
 
 function taskStats(activeTasks, started = 10) {

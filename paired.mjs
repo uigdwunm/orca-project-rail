@@ -122,15 +122,19 @@ export function pairedServers(connect, makeReader, changed, now = Date.now) {
     return pending;
   }
 
-  function merge(omitted, projects, botProject, bots, hidden, incomplete) {
+  function merge(omitted, projects, botProject, bots, hidden, incomplete, view) {
     if (!states.size) {
       focused = null;
       return { missing: omitted.size, warnings: [] };
     }
     const local = [...projects, botProject].flatMap(p => p.items).find(w => w.active);
     const selection = JSON.stringify([local?.key, local?.items.find(t => t.active)?.key]);
-    // Opening a paired workspace can clear the previous local selection.
-    if (local && selection !== localSelection) focused = null;
+    // Only a confirmed navigation can seed the fast path. A manual switch can invalidate it.
+    const active = view?.activeWorkspace;
+    if (active && focused) {
+      if (active.hostId !== focused.host || scope(active.hostId, active.workspaceKey) !== focused.workspace)
+        focused = null;
+    } else if (local && selection !== localSelection) focused = null;
     localSelection = selection;
     if (!states.get(focused?.host)?.data) focused = null;
     const missing = new Set(omitted);
@@ -146,8 +150,14 @@ export function pairedServers(connect, makeReader, changed, now = Date.now) {
       for (const p of [...data.projects, data.botProject]) {
         for (const w of p.items) {
           if (w.tabsMissing) incomplete.add(w.key);
-          w.active = focused?.host === host && focused.workspace === w.key;
-          if (!w.active) for (const t of w.items) t.active = false;
+          w.active = active ? active.hostId === host && active.workspaceKey === w.nativeWorkspace
+            : focused?.host === host && focused.workspace === w.key;
+          const tab = view?.split?.activeTabId;
+          for (const t of w.items) {
+            if (!w.active) t.active = false;
+            else if (tab) t.active = !t.tabError && (t.key === scope(host, tab) ||
+              tab === "structured-agent-session-" + t.nativeSession);
+          }
         }
       }
       projects.push(...data.projects);

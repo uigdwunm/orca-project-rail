@@ -404,7 +404,7 @@ export function makeReader(call, {
       const pending = paired.sync(missingHosts, names, resume || poll || (structure && !navigation));
       if (navigation && pending.length) await waitForHosts(Promise.all(pending));
     }
-    const remote = paired?.merge(missingHosts, projects, botProject, bots, hidden, incompleteWorkspaces);
+    const remote = paired?.merge(missingHosts, projects, botProject, bots, hidden, incompleteWorkspaces, view);
     const missing = remote?.missing ?? omitted.length;
     const layoutComplete = hostsKnown && !truncated && !missing;
     warning = [warning, missing ? "部分主机的工作区未返回" : "", ...(remote?.warnings ?? [])]

@@ -23,6 +23,7 @@ export function metricsCommand(overview, read) {
       chats.push({
         workspace, session: t.sessionId, state: t.state, started: t.stateStartedAt,
         ...counters(t), agents, activeTasks: t.activeTasks ?? 0,
+        ...(t.taskParent && { taskParent: true }),
         ...(unmetered.length && { unmetered }),
         ...(t.response && { response }),
       });
@@ -188,7 +189,12 @@ export function remoteMetrics(connect, changed, now = Date.now) {
       const t = data.chats.get(JSON.stringify([workspace, row.nativeSession ?? row.sessionId]));
       if (!t) return;
       const sameTurn = t.started === row.stateStartedAt;
-      if (sameTurn && t.started > 0) applyActiveTasks(row, t.activeTasks);
+      // A dispatched session remains a child across turns. Never send its parent's title.
+      if (t.taskParent === true) {
+        row.taskParent = true;
+        row.unread = false;
+        if (row.state === "new") row.state = "read";
+      } else if (sameTurn && t.started > 0) applyActiveTasks(row, t.activeTasks);
       if (navigation) return;
       Object.assign(row, counters(t));
       if (t.agents.length) {
