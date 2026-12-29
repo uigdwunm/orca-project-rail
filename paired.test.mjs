@@ -142,7 +142,7 @@ function taskStats(activeTasks) {
     chats: [{ workspace: "w", session: "same", started: 10, activeTasks, agents: [], ...counters }] };
 }
 
-test("配对主对话已读但仍有派发任务，快捷键按侧栏状态定位跨主机同 ID 会话", async t => {
+test("配对主对话已读但仍有派发任务，快捷键按侧栏状态跨主机跳转并回到本机同 ID 会话", async t => {
   t.mock.timers.enable({ apis: ["Date"], now: 100000 });
   const { start, read, a, b, handlers, client } = fixture(t);
   for (const m of [a, b]) Object.assign(m, { state: "done", started: 10, unread: false });
@@ -154,12 +154,17 @@ test("配对主对话已读但仍有派发任务，快捷键按侧栏状态定�
   assert.deepEqual([parent.state, parent.unread, parent.activeTasks], ["run", false, 1]);
   // Panels would refresh at this age, but the current sample is still usable.
   t.mock.timers.tick(5000);
-  const calls = [];
+  const calls = [], revealed = [];
   a.onRead = b.onRead = method => calls.push(method);
-  const result = await handlers.nextUnread();
-  assert.deepEqual(calls.filter(method => method.startsWith("plugins.")), []);
-  assert.equal(result, "Chat switched");
+  client.onPost = (name, data) => {
+    if (name === "revealChat") revealed.push(data);
+  };
+  assert.equal(await handlers.nextUnread(), "Chat switched");
   assert.equal(client.current, "identity:b");
+  assert.equal(await handlers.previousChat(), "Chat switched");
+  assert.equal(client.current, "w");
+  assert.deepEqual(revealed, [target(projects[2]), target(projects[0])]);
+  assert.deepEqual(calls.filter(method => method.startsWith("plugins.")), []);
 });
 
 test("配对主对话保留阶段回复未读标记，快捷键优先选择正常完成的未读对话", async t => {
