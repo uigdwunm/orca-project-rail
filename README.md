@@ -119,7 +119,7 @@ The commands below use a POSIX shell such as Git Bash. Orca may reject a reposit
 
 ```sh
 mkdir -p .orca/dev/panel .orca/dev/media
-cp orca-plugin.json icon.png worker.mjs chat-actions.mjs chat-tabs.mjs window-navigation.mjs paired.mjs paired-chat.mjs metrics.mjs platform.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
+cp orca-plugin.json icon.png worker.mjs runtime.mjs snapshot.mjs chat-actions.mjs chat-tabs.mjs window-navigation.mjs paired.mjs paired-chat.mjs metrics.mjs platform.mjs layout.mjs layout-storage.mjs storage-writer.mjs bot-chats.mjs dsh.mjs overview.mjs network.mjs recent.mjs response.mjs usage.mjs .orca/dev/
 cp panel/index.html panel/i18n.js panel/layout-sync.js .orca/dev/panel/
 cp media/*.png .orca/dev/media/
 orca plugin dev load .orca/dev --json
