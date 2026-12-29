@@ -1,5 +1,5 @@
 import { chatInventory, coversHost, readAcknowledgements } from "./chat-tabs.mjs";
-import { metricsCommand, remoteMetrics } from "./metrics.mjs";
+import { applyActiveTasks, metricsCommand, remoteMetrics } from "./metrics.mjs";
 import { enablePairedChat } from "./paired-chat.mjs";
 import { pairedServers } from "./paired.mjs";
 import { windowNavigation } from "./window-navigation.mjs";
@@ -722,12 +722,8 @@ export function makeReader(call, {
           }
         }
         // Keep response timing tied to the main turn, even while workers continue.
-        const count = !remoteHost && tasks?.counts.get(t.sessionId);
         if (parent) row.taskParent = titles.get(parent) || true;
-        else if (count && (state === "new" || state === "read")) {
-          row.state = "run";
-          row.activeTasks = count;
-        }
+        else if (!remoteHost) applyActiveTasks(row, tasks?.counts.get(t.sessionId));
         if (bot) {
           row.bot = bot;
           if (remoteHost) row.remoteHost = remoteHost;
@@ -813,7 +809,10 @@ export function makeReader(call, {
     const result = { projects: sections, unassigned, bots, warning, layoutComplete };
     if (hidden.length) result.hiddenProjectIds = hidden;
     if (pairedSnapshot) result.botProject = botProject;
-    if (navigation) return result;
+    if (navigation) {
+      metrics?.apply(projects, bots, names, { navigation });
+      return result;
+    }
     if (exportStats) await usage?.refresh();
     if (usage) {
       const localBots = { items: bots.items.filter(t => !t.remoteHost) };
