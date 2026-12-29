@@ -244,7 +244,7 @@ export function chatActions(orca, call, {
       workspaceKey: nativeWorkspace, repoId: botChat ? null : native(owner),
       tabId: botRow?.backgroundSession || op === "open" ? null : native(tab),
       sessionId: native(session),
-    }, { stopped, log, signal: signal ?? shutdown });
+    }, { stopped, log, signal: signal ?? shutdown, mainOnly: quickLocal && snapshot.mainOnly });
     return {
       op, workspace, tab, session, destination, current, workspaceId, nativeWorkspace,
       unmapped: workspaceId === null, quickLocal, cached, initialWindow,
