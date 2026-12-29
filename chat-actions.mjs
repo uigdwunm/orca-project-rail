@@ -37,21 +37,21 @@ export function chatActions(orca, call, {
 
   function resolveContext({ project, workspace, tab }, snapshot) {
     const botChat = project === snapshot.bots.key;
-    const p = botChat ? snapshot.bots : project === snapshot.unassigned.key
+    const section = botChat ? snapshot.bots : project === snapshot.unassigned.key
       ? snapshot.unassigned : snapshot.projects.find(x => x.key === project);
-    if (!p) throw Error("项目已变更，请刷新");
+    if (!section) throw Error("项目已变更，请刷新");
     if (typeof workspace !== "string") throw Error("工作区已变更，请刷新");
-    const group = !botChat && p.items.find(w => w.key === workspace);
-    const owner = p.unassigned ? group?.ownerProject : project;
+    const group = !botChat && section.items.find(w => w.key === workspace);
+    const owner = section.unassigned ? group?.ownerProject : project;
     if (!owner) throw Error("工作区已变更，请刷新");
     const server = paired.route(workspace);
     const nativeWorkspace = server ? server.raw(workspace) : workspace;
     const botFolder = botChat && nativeWorkspace.startsWith("folder:");
-    const botRow = botChat && p.items.find(t => t.workspace === workspace && t.key === tab);
-    return { p, group, owner, server, nativeWorkspace, botChat, botFolder, botRow };
+    const botRow = botChat && section.items.find(t => t.workspace === workspace && t.key === tab);
+    return { section, group, owner, server, nativeWorkspace, botChat, botFolder, botRow };
   }
 
-  function snapshotTab({ op, tab }, { p, group, server, botChat, botRow }, snapshot, stopped, log) {
+  function snapshotTab({ op, tab }, { section, group, server, botChat, botRow }, snapshot, stopped, log) {
     if (botChat) {
       if (!botRow || (op === "close" && botRow.backgroundSession)) throw Error("Bot 对话已变更，请刷新");
       return { expected: botRow, quickLocal: false };
@@ -62,7 +62,7 @@ export function chatActions(orca, call, {
     const age = Date.now() - panel.readAt;
     // Shortcuts just read the native inventory within their 1.7s deadline.
     const fresh = !!stopped || (snapshot === panel.snapshot && age >= 0 && age <= 6000);
-    const quickLocal = !server && !p.host && !group.host && !group.tabsMissing &&
+    const quickLocal = !server && !section.host && !group.host && !group.tabsMissing &&
       (!expected.hostId || expected.hostId === "local") && snapshot.layoutComplete && fresh &&
       !!expected.sessionId && tab === "agent-session:" + expected.sessionId;
     if (quickLocal) log("local cache=hit");
@@ -74,7 +74,8 @@ export function chatActions(orca, call, {
       ?.tabs.find(x => x.id === tab && x.type === "agent-session");
   }
 
-  function checkedTab(expected, target) {
+  function checkedTab(input, expected, cachedOrInventory) {
+    const target = cachedOrInventory.target ?? inventoryTab(input, cachedOrInventory);
     if (!target?.sessionId || target.sessionId !== expected.sessionId)
       throw Error("标签页已不存在或已变更");
     return target;
@@ -197,8 +198,8 @@ export function chatActions(orca, call, {
     return { workspaceId, current, inventory, initialWindow };
   }
 
-  async function restoreTab({ workspace, session, tab }, { p, owner, botChat, botFolder, request }, current) {
-    const record = p.recent?.find(r => r.workspace === workspace && r.session === session);
+  async function restoreTab({ workspace, session, tab }, { section, owner, botChat, botFolder, request }, current) {
+    const record = section.recent?.find(r => r.workspace === workspace && r.session === session);
     if (!record) throw Error("最近关闭记录已变更，请刷新");
     if (!current || (botChat ? current.bot?.trim() !== record.bot : current.repoId !== owner || current.bot))
       throw Error("原工作区已不可用");
@@ -234,8 +235,7 @@ export function chatActions(orca, call, {
       quickLocal = resolved.quickLocal;
       if (quickLocal) target = resolved.expected;
       else if (botFolder && botRow.backgroundSession) target = { sessionId: botRow.backgroundSession };
-      else target = checkedTab(resolved.expected,
-        cached ? cached.target : inventoryTab(input, inventory ?? await request("chat.inventory")));
+      else target = checkedTab(input, resolved.expected, cached || inventory || await request("chat.inventory"));
       session = target.sessionId;
     }
     const native = id => server && id ? server.raw(id) : id;
@@ -575,8 +575,7 @@ export function chatActions(orca, call, {
         if (!botChat && pendingCloses.has(expected.sessionId)) return { ok: true, canceled: true };
         const cached = server && !botChat && paired.cachedChat(server, owner, workspace, input.tab);
         if (cached) log("close cache=hit");
-        const target = quickLocal ? expected : checkedTab(expected,
-          cached ? cached.target : inventoryTab(input, await request("chat.inventory")));
+        const target = quickLocal ? expected : checkedTab(input, expected, cached || await request("chat.inventory"));
         const result = await closeTab(input, request, target, quickLocal || !!cached);
         if (result.pendingClose) {
           if (quickLocal) panel.readAt = undefined;

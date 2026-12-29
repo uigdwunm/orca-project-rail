@@ -188,7 +188,7 @@ export function remoteMetrics(connect, changed, now = Date.now) {
       const t = data.chats.get(JSON.stringify([workspace, row.nativeSession ?? row.sessionId]));
       if (!t) return;
       const sameTurn = t.started === row.stateStartedAt;
-      if (sameTurn) applyActiveTasks(row, t.activeTasks);
+      if (sameTurn && t.started > 0) applyActiveTasks(row, t.activeTasks);
       if (navigation) return;
       Object.assign(row, counters(t));
       if (t.agents.length) {

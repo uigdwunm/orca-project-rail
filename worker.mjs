@@ -562,16 +562,16 @@ export function makeReader(call, {
     // Keep reads parallel. A single main window is safe to reuse only when
     // its reply came last and no later read delayed candidate selection.
     let mainOnly = false;
-    function otherRead(pending) {
+    function invalidateWindowReuse(pending) {
       if (!navigation || !windows || !pending?.then) return pending;
       return pending.finally(() => { mainOnly = false; });
     }
     const [{ worktrees, truncated, hostScope }, inventory, tasks, view] = await Promise.all([
-      otherRead(call("worktree.ps", {})),
-      otherRead(call("chat.inventory")),
-      otherRead(dispatches(navigation || structure || resume)),
+      invalidateWindowReuse(call("worktree.ps", {})),
+      invalidateWindowReuse(call("chat.inventory")),
+      invalidateWindowReuse(dispatches(navigation || structure || resume)),
       windows?.currentView(() => { mainOnly = true; }),
-      reload ? otherRead(loadProjects()) : null,
+      reload ? invalidateWindowReuse(loadProjects()) : null,
     ]);
     if (
       !reload &&
@@ -579,7 +579,7 @@ export function makeReader(call, {
         (w) => !w.isArchived && !w.bot && !threadHome(w) && !catalog.checkedIds.has(w.repoId),
       )
     )
-      await otherRead(loadProjects());
+      await invalidateWindowReuse(loadProjects());
     const projects = catalog.projects.map((p) => ({ ...p, items: [] }));
     const bots = { key: "bots", name: "Bots", items: [] };
     const botProject = { key: bots.key, items: [] };
@@ -659,7 +659,7 @@ export function makeReader(call, {
           ].filter(Boolean).join(" · ");
         };
         try {
-          chats.push(...await otherRead(background.list(w, chats, events, resume, warn, { navigation, poll })));
+          chats.push(...await invalidateWindowReuse(background.list(w, chats, events, resume, warn, { navigation, poll })));
         } catch (error) {
           warn(error);
         }
@@ -687,7 +687,7 @@ export function makeReader(call, {
           } else {
             if (acknowledgements === undefined) {
               try {
-                acknowledgements = await otherRead(call("chat.acknowledgements"));
+                acknowledgements = await invalidateWindowReuse(call("chat.acknowledgements"));
               } catch {
                 acknowledgements = null;
                 warning = [warning, "本机已读状态暂不可用"].filter(Boolean).join(" · ");
@@ -758,7 +758,7 @@ export function makeReader(call, {
     // A shortcut may be the first read with no visible panel to warm the cache.
     const until = performance.now() + 400;
     if (navigation && paired && loadingHosts && !hostsKnown)
-      await otherRead(Promise.race([loadingHosts, delay(400, null, { ref: false })]));
+      await invalidateWindowReuse(Promise.race([loadingHosts, delay(400, null, { ref: false })]));
     // Some clients return only ["local"] with an empty omittedHostIds list.
     // Discover paired servers independently and query each uncovered host once.
     const missingHosts = new Set(omitted);
@@ -769,7 +769,7 @@ export function makeReader(call, {
         if (id.startsWith("runtime:") && !covered.has(id)) missingHosts.add(id);
       const pending = paired.sync(missingHosts, names, resume || poll || (structure && !navigation));
       if (navigation && pending.length)
-        await otherRead(Promise.race([
+        await invalidateWindowReuse(Promise.race([
           Promise.all(pending), delay(Math.max(1, until - performance.now()), null, { ref: false }),
         ]));
     }
