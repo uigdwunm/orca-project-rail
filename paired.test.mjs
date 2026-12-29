@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { setImmediate as settle } from "node:timers/promises";
+import manifest from "./orca-plugin.json" with { type: "json" };
 import { register, runtime } from "./worker.mjs";
 import { windowNavigation } from "./window-navigation.mjs";
 import { remoteMetrics } from "./metrics.mjs";
@@ -738,7 +739,7 @@ test("诊断串联配对工作区、当前窗口、聊天和统计，不记录�
   b.stats = () => { throw Object.assign(Error("private-user secret-url"), { code: "sensitive-value" }); };
   await handlers.overview({ host: "runtime:b" });
   const log = await handlers.diagnostics();
-  assert.match(log, /Project Rail 0\.2\.7-beta\.5/);
+  assert.equal(log.split("\n", 1)[0].split(" · ")[1], "Project Rail " + manifest.version);
   assert.match(log, /select.*remote[\s\S]*unmapped[\s\S]*worktree.activate.*ok[\s\S]*window.*match[\s\S]*session.tabs.activate.*ok[\s\S]*select.*ok.*ms/);
   assert.match(log, /plugins.invokeCommand.*failed/);
   assert.doesNotMatch(log, /private-user|secret-url|sensitive-value|runtime:b|rail-paired|same|shared|demo/);
