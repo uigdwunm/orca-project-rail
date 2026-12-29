@@ -159,6 +159,28 @@ test("事件早于对话记录时下轮重查，失败状态与已完成区分",
   assert.equal((await h.snapshot(event("failed"))).bots.items[0].state, "fail");
 });
 
+test("Bot 后台事件和实时状态消失后的缓存都保留结束结果", async () => {
+  const { start, chat, chats, event, agents } = setup();
+  const h = start();
+  await h.snapshot();
+  chats.push(chat("new"));
+  const input = event("done");
+  input.events[0].outcome = "unconfirmed";
+  const row = async input => (await h.snapshot(input)).bots.items[0];
+  assert.equal((await row(input)).state, "unknownResult");
+  Object.assign(input.events[0], { state: "working", workingMode: "monitoring", outcome: "failure" });
+  assert.equal((await row(input)).state, "fail");
+  agents.push({ paneKey: "structured-agent-session-new:0", state: "done",
+    mainAgent: { outcome: "cancellation" }, interrupted: true, activity: { unread: true } });
+  assert.equal((await row()).state, "cancelled");
+  agents.pop();
+  const cached = await row();
+  assert.equal(cached.state, "cancelled");
+  assert.equal(cached.unread, false);
+  assert.equal(await h.nextUnread(), "No eligible chat");
+  await h.dispose();
+});
+
 test("校准时接口短暂失败不误关后台对话，其他工作区的事件不重复查询", async () => {
   const { backgroundChats } = await import("./bot-chats.mjs");
   const workspace = "folder:w", w = { worktreeId: workspace, bot: "B", agents: [] };

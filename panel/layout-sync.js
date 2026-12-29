@@ -61,11 +61,18 @@ function createLayoutSync(temporarilyOpen) {
       for (const w of p.items) w.fold = project.workspaces[w.key]?.folded === true && !temporarilyOpen.has(w.token);
     }
   }
-  function apply(projects, bots, snapshot) {
+  function apply(projects, bots, snapshot, unassigned) {
     // Fresh snapshots already carry Worker order and folds.
     if (!snapshot || snapshot.workerId !== current?.workerId || snapshot.revision !== current?.revision)
       restore(projects, bots);
-    for (const operation of pending.values()) replay(projects, bots, operation);
+    if (unassigned && current?.preferences) {
+      unassigned.fold = current.preferences.unassignedFolded === true && !temporarilyOpen.has(unassigned.token);
+    }
+    for (const operation of pending.values()) {
+      if (unassigned && operation.type === "setUnassignedFold")
+        unassigned.fold = operation.folded;
+      else replay(projects, bots, operation);
+    }
   }
   return { accept, apply, enqueue, reject: id => pending.delete(id) };
 }

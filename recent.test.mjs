@@ -258,3 +258,54 @@ test("历史写入连续失败仅提示一次，重试合并期间的关闭并�
   assert.deepEqual(attempts, [["b"], ["b"], ["a", "b"]]);
   await track.dispose();
 });
+
+test("无归属对话切换和恢复均使用实际工作区，关闭最后一条后保留恢复入口", async t => {
+  const handlers = {}, opens = [];
+  const handle = (key, fn) => handlers[key] = fn;
+  const group = "folder-workspace:thread-home-test";
+  const ws = { worktreeId: "folder:a", repoId: group, agents: [], isActive: false };
+  const chat = { type: "agent-session", id: "tab", sessionId: "s", title: "Test", chatStatus: { state: "waiting" } };
+  const frame = { worktree: ws.worktreeId, tabs: [chat] };
+  const dispose = register({
+    panels: { handle, post() {} }, commands: { register: handle },
+    storage: { get() {}, set() {} },
+    host: { call(method, params) {
+      assert.equal(method, "workspace.open");
+      opens.push(params.workspaceId);
+      ws.isActive = true;
+      return { opened: true };
+    } },
+  }, async (method, input) => {
+    if (method === "repo.list") return { repos: [{ id: "p", displayName: "Home" }] };
+    if (method === "worktree.ps") return { worktrees: [ws] };
+    if (method === "chat.inventory") return { snapshots: [frame], complete: true };
+    if (method === "agentSession.reveal") {
+      assert.equal(input.sessionId, "s");
+      frame.tabs.push(chat);
+      return { ok: true, sessionId: "s", workspaceId: ws.worktreeId };
+    }
+    assert.equal(input.worktree, "id:folder:a");
+    assert.equal(input.tabId, chat.id);
+    if (method === "session.tabs.activate") frame.activeTabId = input.tabId;
+    else if (method === "session.tabs.close") frame.tabs = [];
+    else throw Error(method);
+    return {};
+  });
+  t.after(dispose);
+  const section = (await handlers.snapshot()).unassigned;
+  assert.equal(section.unassigned, true);
+  assert.equal(await handlers.nextUnread(), "Chat switched");
+  const target = { project: section.key, workspace: ws.worktreeId };
+  assert.equal((await handlers.action({ ...target, op: "close", tab: chat.id })).ok, true);
+  const history = (await handlers.snapshot()).unassigned;
+  assert.equal(history.recent[0].session, "s");
+  assert.equal(history.items[0].items.length, 0);
+  ws.isActive = false;
+  const restore = () => handlers.action({ ...target, op: "restore", session: "s" });
+  ws.repoId = "p";
+  assert.equal((await restore()).ok, false);
+  ws.repoId = group;
+  assert.equal((await restore()).ok, true);
+  assert.deepEqual(opens, ["folder:a", "folder:a"]);
+  assert.deepEqual((await handlers.snapshot()).unassigned.recent, []);
+});

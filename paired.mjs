@@ -20,6 +20,7 @@ function connection(host, call) {
     if (method === "chat.inventory")
       return { ...result, snapshots: result.snapshots.map(s => ({
         worktree: key(s.worktree), activeTabId: key(s.activeTabId),
+        ...(s.missingIdentity && { missingIdentity: true }),
         tabs: s.tabs?.map(t => ({ type: t.type, id: key(t.id), sessionId: key(t.sessionId), hostId: t.hostId })),
       })) };
     if (method === "worktree.ps")

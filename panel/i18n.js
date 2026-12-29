@@ -2,7 +2,14 @@
 function railStrings(locale) {
   const zh = /^zh(?:-|$)/i.test(locale);
   const strings = {
+    unassigned: ["Unassigned chats", "无归属对话"],
+    missingPane: ["Orca supplied no pane key and the session has no unique saved tab.", "Orca 未返回窗格标识，也无法从本地记录确定唯一标签。"],
+    unmatchedTab: ["The pane key does not match a verified tab for this session.", "窗格标识与这条会话可核实的标签不匹配。"],
+    duplicateTab: ["Multiple chats share a tab ID. Orca cannot be targeted unambiguously.", "多条对话共用一个标签 ID，无法确定操作目标。"],
+    duplicateSession: ["Orca returned this session more than once in the same workspace.", "Orca 在同一工作区重复返回了这条会话。"],
+    tabRetry: ["Switching and closing are disabled. Project Rail will retry on refresh.", "暂时无法切换或关闭。刷新时会自动重试。"],
     logs: ["Logs", "日志"],
+    checkLogs: ["Open Logs for compatibility details.", "打开「日志」查看兼容性详情。"],
     logsTitle: ["Project Rail diagnostics", "Project Rail 诊断日志"],
     dismissLogs: ["Close", "关闭"],
     copyLogs: ["Copy logs", "复制日志"],
@@ -35,6 +42,10 @@ function railStrings(locale) {
     grip: ["Drag or use the arrow keys to reorder", "按住拖动排序，或使用上下方向键"],
     idle: ["Idle", "空闲"],
     failed: ["Failed", "执行失败"],
+    interrupted: ["Interrupted", "已中断"],
+    unknownResult: ["Outcome unknown", "结果未知"],
+    cancelled: ["Cancelled", "已取消"],
+    superseded: ["Superseded", "已替代"],
     working: ["Working", "工作中"],
     background: ["Background", "后台运行"],
     monitoring: ["Reply complete, background task running", "AI 已完成，仍有后台任务运行"],
@@ -51,6 +62,9 @@ function railStrings(locale) {
     newChat: ["New chat", "新对话"],
     parentMissing: ["Parent chat unavailable", "主对话名称不可用"],
     subagent: ["Subagent ", "子智能体 "],
+    childBlocked: ["Blocked", "受阻"],
+    childUnverified: ["Unverified", "无法确认"],
+    childStarted: ["Started ", "开始于 "],
     closed: ["Closed", "已关闭"],
     open: ["Open", "未关闭"],
     unknown: ["Unknown", "未知"],
@@ -96,6 +110,7 @@ function railStrings(locale) {
     delayNote: ["Long reasoning or output can leave gaps in the log.", "长时间思考或生成时，日志也可能暂时没有新进展。"],
     noToday: ["Today's usage is unavailable", "今日用量暂不可用"],
     noUsage: ["No usage data", "暂无用量记录"],
+    noNativeUsage: ["No matching usage yet. Check that usage tracking is enabled in Orca.", "暂无匹配记录，请检查 Orca 是否已开启用量统计。"],
     total: ["Total tokens", "合计 Token"],
     cores: [" cores", " 核"],
     noCPU: ["CPU unavailable", "CPU 暂不可用"],
@@ -151,6 +166,7 @@ function railStrings(locale) {
     "探测不可用": "Probe unavailable",
     "聊天标签 ID 暂不可用": "Chat tab IDs temporarily unavailable",
     "聊天标签布局暂不可用": "Chat tab layout temporarily unavailable",
+    "窗口定位暂不可用": "Window lookup temporarily unavailable",
     "Orca CLI 读取聊天列表失败": "Orca CLI could not list chats.",
     "Orca 聊天列表不完整": "Incomplete Orca chat list",
     "Orca 聊天记录无效": "Invalid Orca chat entry",
@@ -163,6 +179,10 @@ function railStrings(locale) {
     "远程主机暂不可用": "Remote host unavailable",
     "远程工作区已变更，请刷新": "Remote workspace changed. Please refresh.",
     "当前客户端未切换到远程工作区": "This client did not switch to the remote workspace.",
+    "目标窗口已关闭或归属已变更，请刷新": "The target window closed or ownership changed. Please refresh.",
+    "未能确认目标窗口，请重试": "Could not confirm the target window. Try again.",
+    "Orca CLI 聚焦目标窗口失败": "Orca CLI could not focus the target window.",
+    "Orca CLI 读取客户端窗口失败": "Orca CLI could not list the current client's windows.",
     "客户端窗口列表格式无效": "Invalid client window list.",
     "当前客户端无法唯一识别此远程工作区": "This client could not uniquely identify the remote workspace.",
     "当前客户端未打开工作区": "This client did not open the workspace.",
@@ -204,6 +224,7 @@ function railStrings(locale) {
   function message(value) {
     if (zh || !value) return value;
     return value.split(" · ").map(part => Object.hasOwn(messages, part) ? messages[part] : part
+      .replace(/^有 (\d+) 条聊天记录缺少有效身份，已跳过$/, "Skipped chat records with missing or invalid identifiers ($1)")
       .replace(/ · 无法唯一识别 Bot，请刷新$/, " — Could not uniquely identify the bot. Please refresh.")
       .replace(/ 后台对话刷新失败（(.+)）$/, " — Background chat refresh failed ($1)")
       .replace(/^最近关闭记录读写失败（(.+)）$/, "Chat history unavailable ($1)")

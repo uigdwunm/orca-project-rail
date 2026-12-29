@@ -2,6 +2,7 @@ import { chatInventory, coversHost, readAcknowledgements } from "./chat-tabs.mjs
 import { metricsCommand, remoteMetrics } from "./metrics.mjs";
 import { enablePairedChat } from "./paired-chat.mjs";
 import { pairedServers } from "./paired.mjs";
+import { windowNavigation } from "./window-navigation.mjs";
 import { createLayout } from "./layout.mjs";
 import { backgroundChats, botOwners } from "./bot-chats.mjs";
 import { networkReader } from "./network.mjs";
@@ -15,7 +16,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { recentHistory } from "./recent.mjs";
 import { overviewReader } from "./overview.mjs";
 import { ModuleDiagnostic, paths, prepareRemoteStore } from "./platform.mjs";
-import { loadUsage, sharedUsage, usageTracker, sql } from "./usage.mjs";
+import { addUsage, loadUsage, sharedUsage, usageTracker, sql } from "./usage.mjs";
 
 const runCli = promisify(execFile);
 const loadModule = createRequire(import.meta.url);
@@ -41,10 +42,69 @@ function failureDetails(error) {
     " reason=" + (reason.join(",") || "unknown");
 }
 
+const checks = {
+  workspaces: ["Workspaces", "工作区列表"], chats: ["Chat list", "对话列表"],
+  live: ["Live tabs", "实时标签接口"], saved: ["Saved tabs", "备用标签读取"],
+  windows: ["Window lookup", "窗口定位"], usage: ["Token usage", "Token 统计"],
+};
+const outcomes = {
+  unchecked: ["Not checked", "未检查"], ok: ["OK", "正常"], unused: ["Not used", "未使用"],
+  sqlite: ["OK · SQLite", "正常 · SQLite"], cli: ["OK · CLI fallback", "正常 · CLI 回退"],
+  unavailable: ["Unavailable", "暂不可用"], timeout: ["Timed out", "请求超时"],
+  missing: ["Method not found", "接口不存在"], format: ["Invalid response", "返回格式异常"],
+  partial: ["Incomplete", "数据不完整"], denied: ["Access denied", "权限不足"],
+  ids: ["SQLite tab IDs unavailable", "SQLite 标签 ID 读取失败"],
+  layout: ["SQLite layout unavailable", "SQLite 布局读取失败"],
+  both: ["SQLite tab IDs and layout unavailable", "SQLite 标签 ID 和布局读取失败"],
+  module: ["Runtime module missing", "运行模块缺失"],
+  failed: ["Failed", "异常"],
+};
+
+function reasonOf(error) {
+  if (error instanceof ModuleDiagnostic) return "module";
+  if (error instanceof SyntaxError || error?.cause instanceof SyntaxError ||
+      /格式无效|列表不完整/.test(error?.message)) return "format";
+  const details = failureDetails(error);
+  if (/unknown_method|method_not_found/.test(details)) return "missing";
+  if (/timeout|ETIMEDOUT/.test(details) || error?.cause?.killed) return "timeout";
+  if (/permission_denied|unauthorized|forbidden/.test(details)) return "denied";
+  return "unavailable";
+}
+
 // Keep only fixed step labels and outcomes. Never stringify parameters, RPC
 // results or exceptions, even on failure. The buffer lives with the worker.
-function diagnosticLog() {
+function diagnosticLog(execute) {
   const lines = [];
+  const latest = new Map();
+  function report(key, status, error) {
+    if (error?.name === "AbortError") return;
+    const reason = error ? reasonOf(error) : null;
+    const old = latest.get(key);
+    if (old?.status === status && old.reason === reason) return;
+    latest.set(key, { status, reason });
+    if (old || !["ok", "unused"].includes(status))
+      record("check " + key + " " + status + (reason ? " " + reason : ""));
+  }
+  function summary(zh, issuesOnly = false) {
+    const lang = zh ? 1 : 0;
+    const rows = [];
+    for (const [key, labels] of Object.entries(checks)) {
+      const { status = "unchecked", reason } = latest.get(key) ?? {};
+      if (issuesOnly && ["unchecked", "ok", "unused", "sqlite", "cli"].includes(status)) continue;
+      if (issuesOnly && key === "live" && !["ids", "layout", "both"].includes(latest.get("saved")?.status)) continue;
+      const detail = reason ? " · " + outcomes[reason][lang] : "";
+      rows.push(labels[lang] + "  " + outcomes[status][lang] + detail);
+    }
+    return rows.join("\n");
+  }
+  function annotate(data, zh) {
+    if (latest.get("windows")?.status === "failed")
+      data.warning = [data.warning, "窗口定位暂不可用"].filter(Boolean).join(" · ");
+    if (data.warning) {
+      const details = summary(zh, true);
+      if (details) data.warningDetails = details;
+    }
+  }
   let sequence = 0;
   function record(step) {
     lines.push(new Date().toISOString() + " " + step);
@@ -65,13 +125,27 @@ function diagnosticLog() {
       throw error;
     }
   }
-  function read() {
+  // Bun workers may omit ORCA_APP_VERSION. Only ask the CLI on first log open.
+  let hostVersion;
+  async function orcaVersion() {
+    const version = value => /^\d+\.\d+\.\d+(?:-(?:alpha|beta|rc)\.?\d+)?$/.test(value) ? value : null;
+    const host = version(process.env.ORCA_APP_VERSION);
+    if (host || !execute) return host ?? "—";
+    try {
+      const { stdout } = await execute(paths.cli, ["--version"], { timeout: 1500, windowsHide: true, maxBuffer: 4096 });
+      return version(stdout.trim()) ?? "—";
+    } catch {
+      return "—"; // Version lookup must not block access to diagnostics.
+    }
+  }
+  async function read(input) {
     const engine = process.versions.bun ? "Bun " + process.versions.bun : "Node " + process.versions.node;
     const version = loadModule("./orca-plugin.json").version;
-    return ["Project Rail " + version + " " + process.platform + "/" + engine +
-      " store=" + (storeMode ?? "unused"), ...lines].join("\n");
+    const orca = await (hostVersion ??= orcaVersion());
+    return ["Orca " + orca + " · Project Rail " + version, summary(input?.zh),
+      process.platform + "/" + engine + " store=" + (storeMode ?? "unused"), "", ...lines].join("\n");
   }
-  return { trace, measure, read };
+  return { trace, measure, read, report, annotate };
 }
 
 function projectList({ repos } = {}) {
@@ -132,28 +206,58 @@ export function runtime(environment = null, execute = runCli) {
     }
   }
 
-  const inventory = chatInventory(environment === null);
+  const diagnostics = environment === null ? diagnosticLog(execute) : null;
+  const inventory = chatInventory(environment === null, Date.now, diagnostics?.report);
   let client;
-  return async function dispatch(method, params = null, options) {
-    if (method === "client.workspace") {
+  async function dispatch(method, params = null, options) {
+    if (method === "client.focusWindow") {
+      if (environment !== null) throw Error("只能从当前客户端读取窗口");
+      const { windowKey } = params;
+      if (typeof windowKey !== "string" || !windowKey || windowKey.trim() !== windowKey ||
+          windowKey.startsWith("-")) throw Error("客户端窗口列表格式无效");
+      options?.signal?.throwIfAborted();
+      const result = await callCli(["window", "focus", windowKey], "聚焦目标窗口", options?.signal);
+      if (result?.focused !== true || result.windowKey !== windowKey) throw Error("未能确认目标窗口，请重试");
+      return;
+    }
+    if (method === "client.workspace" || method === "client.windows") {
       if (environment !== null) throw Error("只能从当前客户端读取窗口");
       const { signal, log } = options ?? {};
+      const parse = result => {
+        const view = windowWorkspace(result);
+        if (method === "client.workspace") return view;
+        if (!result.windows.length || result.windows.some(w =>
+          typeof w.windowKey !== "string" || !w.windowKey || !Array.isArray(w.claims)))
+          throw Error("客户端窗口列表格式无效");
+        return result;
+      };
       signal?.throwIfAborted();
       try {
-        const view = windowWorkspace(await dispatch("window.list", null, { signal, timeoutMs: 600 }));
+        const view = parse(await dispatch("window.list", null, { signal, timeoutMs: 600 }));
         signal?.throwIfAborted();
         log?.("window source=runtime");
+        if (method === "client.windows") diagnostics.report("windows", "ok");
         return view;
       } catch (cause) {
         signal?.throwIfAborted();
         log?.("window source=cli fallback " + failureDetails(cause));
-        return windowWorkspace(await callCli(["window", "list"], "读取客户端窗口", signal));
+        const view = parse(await callCli(["window", "list"], "读取客户端窗口", signal));
+        if (method === "client.windows") diagnostics.report("windows", "cli", cause);
+        return view;
       }
     }
     if (method === "chat.acknowledgements")
       return environment === null ? readAcknowledgements() : null;
-    if (method === "chat.inventory")
-      return inventory.read(() => callCli(["agent", "list"], "读取聊天列表", options?.signal), params);
+    if (method === "chat.inventory") {
+      const signal = options?.signal;
+      signal?.throwIfAborted();
+      const result = await inventory.read(
+        () => callCli(["agent", "list"], "读取聊天列表", signal), params,
+        () => dispatch("session.tabs.listAll", null, { signal, timeoutMs: 400 }),
+      );
+      signal?.throwIfAborted();
+      return result;
+    }
     if (method === "repo.list")
       return projectList(await callCli(["repo", "list"], "读取项目列表", options?.signal));
     // Keep the default host scope. --since would merge separately routed paired servers.
@@ -246,7 +350,23 @@ export function runtime(environment = null, execute = runCli) {
         inventory.remember(workspace, params.tabId);
     }
     return result;
-  };
+  }
+  if (!diagnostics) return dispatch;
+  // Observe existing local reads only. Paired hosts have their own capabilities.
+  async function call(method, params, options) {
+    const key = method === "worktree.ps" ? "workspaces" : method === "chat.inventory" ? "chats" :
+      method === "client.windows" ? "windows" : null;
+    if (!key) return dispatch(method, params, options);
+    try {
+      const result = await dispatch(method, params, options);
+      if (key !== "windows") diagnostics.report(key, result.truncated || result.skipped ? "partial" : "ok");
+      return result;
+    } catch (error) {
+      if (!options?.signal?.aborted) diagnostics.report(key, "failed", error);
+      throw error;
+    }
+  }
+  return Object.assign(call, { diagnostics });
 }
 
 function isMonitoring(status) {
@@ -254,14 +374,28 @@ function isMonitoring(status) {
     (status?.state === "working" && status.workingMode === "monitoring");
 }
 
+const attentionStates = new Set(["fail", "interrupted", "unknownResult"]);
+
+function endState(status) {
+  if (status?.state === "failed") return "fail";
+  if (status?.state === "interrupted") return "interrupted";
+  if (status?.state !== "done" && !isMonitoring(status)) return;
+  // Orca also sets interrupted on cancellation. Prefer the explicit verdict.
+  switch (status.mainAgent?.outcome) {
+    case "failure":
+    case "failed": return "fail";
+    case "interruption": return "interrupted";
+    case "unconfirmed": return "unknownResult";
+    case "cancellation": return "cancelled";
+    case "superseded": return "superseded";
+    case undefined: if (status.interrupted === true) return "interrupted";
+  }
+}
+
 export function stateOf(status, ack, unread) {
   const { state, mainAgent } = status || {};
-  if (
-    state === "failed" ||
-    ["failure", "failed"].includes(mainAgent?.outcome) ||
-    state === "interrupted"
-  )
-    return "fail";
+  const ended = endState(status);
+  if (ended) return ended;
   if (["blocked", "waiting", "permission", "unconfirmed"].includes(state))
     return "wait";
   if (isMonitoring(status)) return "monitoring";
@@ -271,6 +405,43 @@ export function stateOf(status, ack, unread) {
   return (mainAgent?.stateStartedAt ?? status.updatedAt) > (ack || 0)
     ? "new"
     : "read";
+}
+
+const childStates = new Set(["working", "monitoring", "waiting", "blocked", "idle", "done"]);
+function nativeSubagents(status) {
+  const children = Array.isArray(status?.children) ? status.children : [];
+  const summaries = Array.isArray(status?.subagents) ? status.subagents : [];
+  if (!children.length && !summaries.length) return;
+  const agents = new Map();
+  const text = v => typeof v === "string" ? v.trim() : "";
+  function add(entry, rawId, startedAt, settled) {
+    // Orca prefixes Codex IDs in the summary but not in the child record.
+    const id = text(rawId).replace(/^codex-agent:/, "");
+    if (!id || agents.has(id)) return;
+    let state = "unverifiable";
+    if (settled) {
+      state = ["failed", "cancelled"].includes(entry.outcome) ? entry.outcome : "done";
+    } else if (status.subagentObservation === "live" && childStates.has(entry.state)) {
+      state = entry.state;
+    }
+    // Descriptions, operations and last messages can contain private task text.
+    const model = text(entry.model), type = text(entry.agentType);
+    const name = text(entry.name) || type || null;
+    agents.set(id, {
+      name, state, tokens: null,
+      ...(type && name !== type && { type }),
+      ...(model && { model }),
+      ...(Number.isSafeInteger(startedAt) && startedAt > 0 && startedAt <= 8.64e15 && { startedAt }),
+    });
+  }
+  for (const child of children) {
+    if (child?.kind !== "agent" || !["live", "settled"].includes(child.membership)) continue;
+    add(child, text(child.providerId) || child.id, child.firstObservedAt, child.membership === "settled");
+  }
+  for (const summary of summaries) {
+    if (summary) add(summary, summary.id, summary.startedAt, false);
+  }
+  if (agents.size) return agents;
 }
 
 export async function readDispatches(db = paths.orchestration) {
@@ -322,8 +493,16 @@ function hostNames(hosts) {
   return names;
 }
 
+// Orca's "No project" folders are not repositories. A normal project named
+// Home, a Bot Home and the floating workspace all have different identities.
+function threadHome(w) {
+  return !w.bot && w.worktreeId.startsWith("folder:") &&
+    /^folder-workspace:thread-home-.+/.test(w.repoId);
+}
+
 export function makeReader(call, {
   now = Date.now,
+  windows,
   usage,
   trackRecent,
   monitor,
@@ -379,16 +558,17 @@ export function makeReader(call, {
   return async function read({ structure = false, events = [], resume = false, poll = false, navigation = false, pairedSnapshot = false, exportStats = false } = {}) {
     // worktree.ps also carries active workspace, activity order and per-pane unread.
     const reload = structure || !catalog || now() - catalog.checked >= (navigation ? 6000 : 60000);
-    const [{ worktrees, truncated, hostScope }, inventory, tasks] = await Promise.all([
+    const [{ worktrees, truncated, hostScope }, inventory, tasks, view] = await Promise.all([
       call("worktree.ps", {}),
       call("chat.inventory"),
       dispatches(navigation || structure || resume),
+      windows?.currentView(),
       reload ? loadProjects() : null,
     ]);
     if (
       !reload &&
       worktrees.some(
-        (w) => !w.isArchived && !w.bot && !catalog.checkedIds.has(w.repoId),
+        (w) => !w.isArchived && !w.bot && !threadHome(w) && !catalog.checkedIds.has(w.repoId),
       )
     )
       await loadProjects();
@@ -405,9 +585,12 @@ export function makeReader(call, {
           if (tab.sessionId) titles.set(tab.sessionId, tab.title);
     let acknowledgements, remoteReadWarning = false;
     const targets = [];
+    const childRows = new Map();
     const incompleteWorkspaces = new Set();
     const omitted = hostScope?.omittedHostIds ?? [];
     let warning = truncated ? "工作区列表被截断" : "";
+    if (inventory.skipped)
+      warning = [warning, `有 ${inventory.skipped} 条聊天记录缺少有效身份，已跳过`].filter(Boolean).join(" · ");
     if (inventory.tabIdsUnavailable)
       warning = [warning, "聊天标签 ID 暂不可用"].filter(Boolean).join(" · ");
     if (inventory.layoutUnavailable)
@@ -416,8 +599,13 @@ export function makeReader(call, {
       warning = [warning, "子任务状态读取失败，沿用原生对话状态"].filter(Boolean).join(" · ");
     for (const w of worktrees) {
       if (w.isArchived) continue;
-      const p = byProject.get(w.repoId);
+      let p = byProject.get(w.repoId);
       const bot = typeof w.bot === "string" && w.bot.trim();
+      if (!p && threadHome(w) && !catalog.hiddenProjectIds.includes(w.repoId)) {
+        p = { key: w.repoId, unassigned: true, items: [] };
+        projects.push(p);
+        byProject.set(p.key, p);
+      }
       if (!bot && !p) {
         // Folder workspaces may have an ID that repo.list never returns.
         catalog.checkedIds.add(w.repoId);
@@ -427,10 +615,15 @@ export function makeReader(call, {
       if (p && !p.host && w.hostId && w.hostId !== "local") p.host = w.hostId;
       const remoteHost = w.hostId && w.hostId !== "local" ? w.hostId : p?.host;
       const s = byWorkspace.get(w.worktreeId);
+      const focused = view?.activeWorkspace;
+      const active = focused ? focused.hostId === (remoteHost || "local") &&
+        focused.workspaceKey === w.worktreeId : w.isActive;
+      const split = active && view?.split;
       const group = {
         key: w.worktreeId,
+        ...(remoteHost && { hostId: remoteHost }),
         name: bot || w.displayName || w.branch || p.name,
-        active: w.isActive,
+        active,
         items: [],
       };
       (bot ? botProject : p).items.push(group);
@@ -439,7 +632,7 @@ export function makeReader(call, {
         !w.agents.some(a => a.paneKey?.startsWith("structured-agent-session-") &&
           !s?.tabs.some(t => a.paneKey.startsWith("structured-agent-session-" + t.sessionId + ":")));
       const tabs = Array.isArray(s?.tabs) ? s.tabs : covered ? [] : null;
-      if (!tabs || (inventory.complete && !covered)) {
+      if (!tabs || inventory.unassigned || s?.missingIdentity || (inventory.complete && !covered)) {
         group.tabsMissing = true;
         incompleteWorkspaces.add(w.worktreeId);
       }
@@ -477,7 +670,7 @@ export function makeReader(call, {
             status?.state === "working" && status.workingMode === "monitoring" &&
             status.mainAgent?.state === "done" && status.mainAgent.stateStartedAt > 0)
           unread = undefined;
-        if ((status?.state === "done" || isMonitoring(status)) && typeof unread !== "boolean") {
+        if ((status?.state === "done" || isMonitoring(status)) && typeof unread !== "boolean" && !endState(status)) {
           if (pairedSnapshot || remoteHost) {
             if (!remoteReadWarning)
               warning = [warning, "远程已读状态暂不可用"].filter(Boolean).join(" · ");
@@ -502,7 +695,10 @@ export function makeReader(call, {
           key: t.id,
           sessionId: t.sessionId,
           name: t.title || a?.conversationName || "",
-          active: !!((pairedSnapshot || w.isActive) && s?.activeTabId === t.id),
+          ...(t.tabError && { tabError: t.tabError }),
+          active: !!(!t.tabError && (pairedSnapshot || active) && (split?.activeTabId
+            ? split.activeTabId === t.id || split.activeTabId === "structured-agent-session-" + t.sessionId
+            : s?.activeTabId === t.id)),
           state,
           stateStartedAt: [
             status?.stateStartedAt,
@@ -515,6 +711,15 @@ export function makeReader(call, {
           time: Number.isFinite(sortAt) && sortAt > 0 ? sortAt : 0,
         };
         if (t.hostId && (pairedSnapshot || t.hostId !== "local")) row.hostId = t.hostId;
+        if (!navigation) {
+          if (["claude", "muse", "opencode", "opencode2"].includes(a?.agentType))
+            row.nativeUsage = true;
+          const native = nativeSubagents(a ?? status);
+          if (native) {
+            row.agents = [...native.values()];
+            childRows.set(row, native);
+          }
+        }
         // Keep response timing tied to the main turn, even while workers continue.
         const count = !remoteHost && tasks?.counts.get(t.sessionId);
         if (parent) row.taskParent = titles.get(parent) || true;
@@ -529,7 +734,8 @@ export function makeReader(call, {
           bots.items.push(row);
         }
         group.items.push(row);
-        if (!remoteHost?.startsWith("runtime:") && !parent && (row.active || ["run", "new", "monitoring", "fail"].includes(state)))
+        if (!remoteHost?.startsWith("runtime:") && !parent &&
+            (row.active || ["run", "new", "monitoring"].includes(state) || attentionStates.has(state)))
           targets.push({
             row,
             session: t.sessionId,
@@ -571,9 +777,21 @@ export function makeReader(call, {
     for (const p of projects)
       for (const w of p.items) w.items.sort(byActivity);
     bots.items.sort(byActivity);
+    // Scope paired IDs before combining the rows. Keep the original projects
+    // for host-specific usage and the original owners for navigation.
+    const homes = pairedSnapshot || exportStats ? [] : projects.filter(p => p.unassigned);
+    const sections = homes.length ? projects.filter(p => !p.unassigned) : projects;
+    const unassigned = { key: "rail:unassigned", unassigned: true, items: [] };
+    for (const p of homes) {
+      for (const w of p.items) {
+        w.ownerProject = p.key;
+        if (p.host) w.host = names.get(p.host) || p.host;
+        unassigned.items.push(w);
+      }
+    }
     if (trackRecent && !navigation) {
       try {
-        const recentWarning = trackRecent([...projects, botProject], {
+        const recentWarning = trackRecent([unassigned, botProject, ...sections], {
           incompleteWorkspaces, layoutComplete,
         });
         if (recentWarning) warning = [warning, recentWarning].filter(Boolean).join(" · ");
@@ -591,14 +809,14 @@ export function makeReader(call, {
           .join(" · ");
       }
     }
-    const result = { projects, bots, warning, layoutComplete };
+    const result = { projects: sections, unassigned, bots, warning, layoutComplete };
     if (hidden.length) result.hiddenProjectIds = hidden;
     if (pairedSnapshot) result.botProject = botProject;
     if (navigation) return result;
     if (exportStats) await usage?.refresh();
     if (usage) {
       const localBots = { items: bots.items.filter(t => !t.remoteHost) };
-      const usageWarning = usage.apply(projects.filter(p => !p.host), localBots);
+      const usageWarning = usage.apply(projects.filter(p => !p.host), localBots, childRows);
       if (localBots.parts) Object.assign(bots, { tokens: localBots.tokens, parts: localBots.parts });
       result.warning = [warning, usageWarning].filter(Boolean).join(" · ");
     }
@@ -610,6 +828,8 @@ export function makeReader(call, {
     }
     if (metrics?.apply(projects, bots, names))
       result.warning = [result.warning, "部分远程统计不可用"].filter(Boolean).join(" · ");
+    for (const p of homes)
+      for (const part of p.parts ?? []) addUsage(unassigned, part, part.tokens);
     if (getHosts) for (const p of projects)
       if (p.host) p.host = names.get(p.host) || p.host;
     return result;
@@ -620,16 +840,28 @@ function navigationId(workspace, tab) {
   return JSON.stringify([workspace, tab]);
 }
 
-function navigationRows({ projects, bots }) {
+function navigationPriority(chat) {
+  if (chat.taskParent) return 0;
+  if (chat.state === "wait") return 1;
+  if (chat.state === "run") return 4; // Dispatched work can also have an unread update.
+  if (attentionStates.has(chat.state)) return 3;
+  return chat.unread ? 2 : 0;
+}
+
+function navigationRows({ projects, bots, unassigned }) {
   const rows = [];
   function add(project, workspace, chat) {
+    if (chat.tabError) return;
     rows.push({
       id: navigationId(workspace, chat.key),
       project, workspace, tab: chat.key, active: chat.active,
-      priority: chat.taskParent ? 0 : chat.state === "wait" ? 1 : chat.state === "run" ? 3 : chat.unread ? 2 : 0,
+      priority: navigationPriority(chat),
       started: chat.stateStartedAt ?? Infinity,
     });
   }
+  const chats = unassigned.items.flatMap(w => w.items.map(chat => ({ workspace: w.key, chat })));
+  chats.sort((a, b) => b.chat.time - a.chat.time);
+  for (const { workspace, chat } of chats) add(unassigned.key, workspace, chat);
   for (const chat of bots.items) add(bots.key, chat.workspace, chat);
   for (const p of projects)
     for (const w of p.items)
@@ -672,10 +904,11 @@ export function deactivate() {
 }
 
 export default function activate(orca) {
-  disposeWorker = register(orca, runtime(), loadUsage, readDispatches, { getHosts: listHosts });
+  const call = runtime();
+  disposeWorker = register(orca, call, loadUsage, readDispatches, { getHosts: listHosts, windows: windowNavigation(call) });
 }
 
-export function register(orca, call, load, loadTasks, { connect = runtime, getHosts } = {}) {
+export function register(orca, call, load, loadTasks, { connect = runtime, getHosts, windows } = {}) {
   function reportStorageFailure(error) {
     const type = error.cause instanceof TypeError ? "TypeError"
       : error.cause instanceof RangeError ? "RangeError" : "Error";
@@ -694,6 +927,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
     if (operation && operation.type !== "move") {
       const project = JSON.stringify(["root", operation.projectId]);
       const token = operation.type === "setBotsFold" ? JSON.stringify(["sections", "bots"])
+        : operation.type === "setUnassignedFold" ? JSON.stringify(["root", "rail:unassigned"])
         : operation.type === "setProjectFold" ? project : JSON.stringify([project, operation.workspaceId]);
       folds.set(token, revision);
     }
@@ -712,8 +946,9 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
     return ack;
   });
   void layout.initialize().catch(cause => reportStorageFailure(new Error("布局读取失败", { cause })));
+  const diagnostics = call.diagnostics ?? diagnosticLog();
   const sample = sharedUsage(load);
-  const usage = load && usageTracker(sample);
+  const usage = load && usageTracker(sample, diagnostics.report);
   const localOverview = overviewReader(sample);
   const readStats = makeReader(call, {
     usage, monitor: responseMonitor(), loadTasks, getHosts: null,
@@ -730,7 +965,6 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
   };
   const paired = pairedServers(connect, makeReader, changed);
   const operations = ["open", "select", "close", "dismiss", "restore"];
-  const diagnostics = diagnosticLog();
   orca.panels.handle("diagnostics", diagnostics.read);
   const metrics = remoteMetrics(id => {
     const remote = connect(id);
@@ -764,7 +998,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
     return { ...data, hosts: options };
   });
   const read = makeReader(call, {
-    paired, metrics, changed, getHosts: getHosts ? hosts : null,
+    paired, metrics, windows, changed, getHosts: getHosts ? hosts : null,
     usage,
     trackRecent: recent,
     monitor: responseMonitor(),
@@ -818,6 +1052,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
     lastReadAt = started;
     visit(navigationRows(result).find((row) => row.active)?.id);
     const { preferences, ...data } = layout.apply(result);
+    diagnostics.annotate(data, input?.zh);
     return { ...data, layout: sharedLayout(preferences), pendingCloses: [...pendingCloses] };
   }));
 
@@ -918,9 +1153,10 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
     for (let i = 0; i < 12; i++) {
       if (i) await delay(125);
       const inventory = await readInventory();
-      const tabs = inventory.snapshots.find(s => s.worktree === workspace)?.tabs;
-      const covered = inventory.complete ? coversHost(inventory, host) : !!tabs;
-      if (covered && !tabs?.some(x => x.id === tab || x.sessionId === session)) return inventory;
+      const frame = inventory.snapshots.find(s => s.worktree === workspace);
+      const covered = inventory.complete ? coversHost(inventory, host) : !!frame?.tabs;
+      if (covered && !inventory.unassigned && !frame?.missingIdentity &&
+          !frame?.tabs?.some(x => x.id === tab || x.sessionId === session)) return inventory;
     }
     throw Error("未能确认关闭，请查看原生标签页");
   }
@@ -969,15 +1205,18 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
     try {
       const { op, project, workspace, session } = input;
       let tab = input.tab;
+      if ((op === "select" || op === "close") && !tab) throw Error("无法识别聊天标签");
       if (!operations.includes(op))
         throw Error("未知操作");
       if (!snapshot) snapshot = last = await diagnostics.measure(log, "snapshot", () => read());
       const botChat = project === snapshot.bots.key;
-      const p = botChat
-        ? snapshot.bots
-        : snapshot.projects.find((x) => x.key === project);
+      const p = botChat ? snapshot.bots : project === snapshot.unassigned.key
+        ? snapshot.unassigned : snapshot.projects.find(x => x.key === project);
       if (!p) throw Error("项目已变更，请刷新");
       if (typeof workspace !== "string") throw Error("工作区已变更，请刷新");
+      const group = !botChat && p.items.find(w => w.key === workspace);
+      const owner = p.unassigned ? group?.ownerProject : project;
+      if (!owner) throw Error("工作区已变更，请刷新");
       server = paired.route(workspace);
       log(op + (server ? " remote" : " local") + (stopped ? " shortcut" : " panel"));
       if (server) signal = AbortSignal.timeout(stopped ? 1700 : 8000);
@@ -1004,7 +1243,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       if (pairedWorkspace && op === "select") {
         projection = await diagnostics.measure(log, "workspace.list", () => orca.host.call("workspace.list"));
         const unmappedHost = !projection.truncated && !projection.workspaces.some(w => w.hostId === server.host);
-        if (unmappedHost && !botChat) cached = paired.cachedChat(server, project, workspace, tab);
+        if (unmappedHost && !botChat) cached = paired.cachedChat(server, owner, workspace, tab);
         if (cached) {
           workspaceId = null;
           log("workspace.list unmapped cache=hit focus=" + cached.focus);
@@ -1023,7 +1262,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         current = worktrees.find(w => w.worktreeId === workspace && !w.isArchived);
       }
       if (pairedWorkspace && !cached) {
-        if (!current?.path || (!botChat && (current.bot || current.repoId !== project)) ||
+        if (!current?.path || (!botChat && (current.bot || current.repoId !== owner)) ||
             (botChat && op === "select" && (!botRow || current.bot?.trim() !== botRow.bot)))
           throw Error("远程工作区已变更，请刷新");
         const { workspaces, truncated } = projection ?? await diagnostics.measure(log, "workspace.list",
@@ -1045,7 +1284,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           !current ||
           (botChat
             ? current.bot?.trim() !== record.bot
-            : current.repoId !== project || current.bot)
+            : current.repoId !== owner || current.bot)
         )
           throw Error("原工作区已不可用");
         if (!botFolder) {
@@ -1076,7 +1315,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         if (op === "open" || !botRow || (op === "close" && botRow.backgroundSession))
           throw Error("Bot 对话已变更，请刷新");
       } else {
-        const w = p.items.find((x) => x.key === workspace);
+        const w = group;
         if (!w) throw Error("工作区已变更，请刷新");
         expected = w.items.find(x => x.key === tab);
         if (op !== "open" && !expected)
@@ -1084,7 +1323,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         const age = Date.now() - lastReadAt;
         // Shortcuts just read the native inventory within their 1.7s deadline.
         const fresh = !!stopped || (snapshot === last && age >= 0 && age <= 6000);
-        quickLocal = !server && !p.host && (op === "select" || op === "close") && !w.tabsMissing &&
+        quickLocal = !server && !p.host && !w.host && (op === "select" || op === "close") && !w.tabsMissing &&
           (!expected.hostId || expected.hostId === "local") &&
           snapshot.layoutComplete && fresh &&
           !!expected.sessionId && tab === "agent-session:" + expected.sessionId;
@@ -1092,7 +1331,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
       }
       if (op === "close" && expected) {
         if (pendingCloses.has(expected.sessionId)) return { ok: true, canceled: true };
-        if (server) cached = paired.cachedChat(server, project, workspace, tab);
+        if (server) cached = paired.cachedChat(server, owner, workspace, tab);
         if (cached) log("close cache=hit");
       }
       const worktree = "id:" + workspace;
@@ -1138,7 +1377,20 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         await confirmClose(() => request("chat.inventory"), workspace, tab, target.sessionId, target.hostId);
         return { ok: true, closedSession: target.sessionId };
       }
+      const native = id => server && id ? server.raw(id) : id;
+      const destination = windows && !(botFolder && server) && await windows.route({
+        hostId: server?.host ?? group?.hostId ?? target?.hostId ?? current?.hostId ?? "local",
+        workspaceKey: nativeWorkspace, repoId: botChat ? null : native(owner),
+        tabId: botRow?.backgroundSession || op === "open" ? null : native(tab),
+        sessionId: native(op === "restore" ? session : target?.sessionId),
+      }, { stopped, log, signal: signal ?? shutdown.signal });
+      const finish = async tab => {
+        if (destination) await destination.confirm();
+        selected = true;
+        return tab ? { ok: true, tab } : { ok: true };
+      };
       const active = async () => {
+        if (destination) return destination.active();
         if (pairedWorkspace) {
           signal.throwIfAborted();
           if (workspaceId === null) {
@@ -1177,6 +1429,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         log(match ? "workspace match" : "workspace mismatch");
         return match;
       };
+      let verifyLocalReply = false;
       const activateTab = async () => {
         try {
           const result = await request("session.tabs.activate", { worktree, tabId: tab, navigation: "all" });
@@ -1189,9 +1442,22 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           const sessionState = match(returnedSession, op === "restore" ? session : target.sessionId);
           log("reply tab=" + tabState + " workspace=" + workspaceState + " session=" + sessionState);
           if (quickLocal) {
+            // A workspace being mounted can still report its former active chat.
+            // Only defer verification if the reply also identifies our exact target.
+            if (workspaceState === "match" && tabState === "mismatch") {
+              const matches = result.tabs?.filter(t => t.id === tab);
+              if (matches?.length === 1 && matches[0].type === "agent-session" &&
+                  matches[0].sessionId === target.sessionId) {
+                verifyLocalReply = true;
+                localConfirmed = false;
+                log("previous-tab target=verified");
+                return;
+              }
+            }
             if ([tabState, workspaceState, sessionState].includes("mismatch"))
               throw Error("对话未切换，请重试");
             localConfirmed = [tabState, workspaceState, sessionState].every(s => s === "match");
+            verifyLocalReply = false;
             return;
           }
           if (tabState !== "match" || workspaceState === "mismatch" || sessionState === "mismatch" ||
@@ -1226,7 +1492,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         switchWorkspace = !activated;
         if (switchWorkspace) log("focus changed");
       } else {
-        switchWorkspace = !botFolder && (cached?.focus === "other" || !(await active()));
+        switchWorkspace = !botFolder && ((!destination && cached?.focus === "other") || !(await active()));
       }
       if (switchWorkspace) {
         const reason = stopped?.();
@@ -1261,6 +1527,7 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
           // without the selection cached before workspace.open.
           const inventory = refreshed ?? await request("chat.inventory", { verifyAfterOpen: true });
           const frame = inventory.snapshots.find(x => x.worktree === workspace);
+          if (!server) log("layout source=" + (frame?.liveLayout ? "runtime" : inventory.layoutUnavailable ? "missing" : "sqlite"));
           if (!frame?.tabs?.some(t => t.id === tab && t.sessionId === (op === "restore" ? session : target.sessionId)))
             throw Error("标签页已不存在或已变更");
           log(!frame.activeTabId ? "after-open tab=unknown"
@@ -1298,17 +1565,33 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
         } else if (op === "restore" || unmapped) {
           await activateTab();
         }
-        if (quickLocal && localConfirmed) {
-          selected = true;
-          return { ok: true, tab };
+        // A detached group can have a different active tab than the main workspace.
+        if (destination?.hasGroup && !botFolder) return await finish(tab);
+        if (verifyLocalReply) {
+          // A delayed activation can win after its reply. Never replay it or
+          // use a remembered selection / persisted layout to prove success.
+          for (let i = 0; i < 3; i++) {
+            if (i) await delay(80);
+            const inventory = await request("chat.inventory", { verifyAfterOpen: true });
+            const frame = inventory.snapshots.find(f => f.worktree === workspace);
+            if (!frame?.liveLayout) break;
+            if (!frame.tabs.some(t => t.id === tab && t.sessionId === target.sessionId))
+              throw Error("标签页已不存在或已变更");
+            if (frame.activeTabId !== tab) continue;
+            if (!(await active())) throw Error("工作区已变更，请刷新");
+            log("live tab=match");
+            localConfirmed = true;
+            break;
+          }
+          if (!localConfirmed) throw Error("对话未切换，请重试");
         }
+        if (quickLocal && localConfirmed) return await finish(tab);
         // A remote inventory only echoes our remembered selection. The actual
         // acknowledgement above is stronger and avoids another CLI round trip.
         if (unmapped && !botChat) {
           if (!cached && !(await active())) throw Error("当前客户端未切换到远程工作区");
           log("tab match source=reply visible-tab=unknown");
-          selected = true;
-          return { ok: true, tab };
+          return await finish(tab);
         }
         // Allow delayed layout writes after activation. The shortcut's
         // independent cancellation deadline still bounds keyboard navigation.
@@ -1348,15 +1631,15 @@ export function register(orca, call, load, loadTasks, { connect = runtime, getHo
             }
           }
           if (unmapped && !(await active())) throw Error("当前客户端未切换到远程工作区");
-          selected = true;
-          return { ok: true, tab: frame.activeTabId };
+          return await finish(frame.activeTabId);
         }
         throw Error("对话未切换，请重试");
       }
-      selected = true;
-      return { ok: true };
+      return await finish();
     } catch (error) {
       const reason = new Map([
+        ["目标窗口已关闭或归属已变更，请刷新", "window-changed"],
+        ["未能确认目标窗口，请重试", "window-unconfirmed"],
         ["远程工作区已变更，请刷新", "workspace-changed"],
         ["工作区切换未完成", "workspace-unconfirmed"],
         ["标签页已不存在或已变更", "stale-tab"],

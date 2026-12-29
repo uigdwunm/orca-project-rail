@@ -58,7 +58,7 @@ function remember(pending, visible, retained) {
     else pending.retained = structuredClone(retained);
     restrictTo(groups, retained);
     pending.operations = operations.filter(op => {
-      if (op.type === "setBotsFold") return true;
+      if (op.type === "setBotsFold" || op.type === "setUnassignedFold") return true;
       const group = groups.get(op.projectId);
       if (op.type === "setProjectFold") return !!group;
       if (op.type === "setWorkspaceFold") return group?.has(op.workspaceId);
@@ -77,6 +77,7 @@ function setFold(layout, op, visible) {
   if (typeof op?.folded !== "boolean") return false;
   const project = visible.has(op.projectId) && layout.projects[op.projectId];
   if (op.type === "setBotsFold") layout.bots.folded = op.folded;
+  else if (op.type === "setUnassignedFold") layout.unassignedFolded = op.folded;
   else if (op.type === "setProjectFold" && project) project.folded = op.folded;
   else if (op.type === "setWorkspaceFold" && visible.get(op.projectId)?.has(op.workspaceId))
     project.workspaces[op.workspaceId].folded = op.folded;
@@ -174,7 +175,7 @@ export function createLayout(storage, warn = () => {}) {
   }
 
   function apply(snapshot, { navigation = false } = {}) {
-    const { projects, bots, layoutComplete } = snapshot;
+    const { projects, bots, unassigned, layoutComplete } = snapshot;
     if (!navigation) {
       visible = new Map(projects.map(p => [p.key, new Set(p.items.map(w => w.key))]));
       const retained = layoutComplete === true ? inventory(visible, snapshot.hiddenProjectIds ?? []) : undefined;
@@ -182,6 +183,7 @@ export function createLayout(storage, warn = () => {}) {
       change(() => reconcile(preferences, visible, retained));
     }
     bots.fold = preferences.bots.folded;
+    if (unassigned) unassigned.fold = preferences.unassignedFolded === true;
     order(projects, preferences.projectOrder);
     for (const p of projects) {
       const project = preferences.projects[p.key];

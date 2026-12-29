@@ -4,6 +4,12 @@ const publicationWindow = 60_000;
 const activeStateLifetime = 5 * 60_000;
 const activeStates = new Set(["working", "blocked", "waiting", "permission", "unconfirmed"]);
 const terminalStates = new Set(["done", "failed", "interrupted"]);
+const outcomes = new Set(["success", "failure", "failed", "interruption", "cancellation", "superseded", "unconfirmed"]);
+
+function cachedResult(outcome, interrupted) {
+  if (outcomes.has(outcome)) return { mainAgent: { outcome } };
+  return interrupted === true ? { interrupted: true } : {};
+}
 
 function chatRows(chats) {
   const rows = new Map();
@@ -36,7 +42,11 @@ function updateStates(entry, events, time) {
     if (activeStates.has(e.state) && time - receivedAt >= activeStateLifetime) continue;
     const stateStartedAt = Number.isFinite(e.stateStartedAt) && e.stateStartedAt > 0
       ? e.stateStartedAt : undefined;
-    entry.states.set(e.id, { state: e.state, receivedAt, stateStartedAt });
+    entry.states.set(e.id, {
+      state: e.state, receivedAt, stateStartedAt,
+      monitoring: e.workingMode === "monitoring",
+      result: cachedResult(e.outcome, e.interrupted),
+    });
   }
 }
 
@@ -186,7 +196,9 @@ export function backgroundChats(call, storage, now = Date.now, notify = () => {}
       // A completed live agent may disappear before another event arrives.
       if (live && !navigation) {
         entry.states.set(id, {
-          state: ["failure", "failed"].includes(live.mainAgent?.outcome) ? "failed" : live.state,
+          state: live.state,
+          monitoring: live.workingMode === "monitoring",
+          result: cachedResult(live.mainAgent?.outcome, live.interrupted),
           stateStartedAt: live.stateStartedAt ?? live.mainAgent?.stateStartedAt,
           receivedAt: time,
         });
@@ -199,6 +211,8 @@ export function backgroundChats(call, storage, now = Date.now, notify = () => {}
         chatStatus: live ?? {
           state: expired ? "done" : event?.state ?? "done",
           stateStartedAt: event?.stateStartedAt ?? row.time,
+          ...(event?.monitoring && !expired && { workingMode: "monitoring" }),
+          ...event?.result,
         },
       });
     }

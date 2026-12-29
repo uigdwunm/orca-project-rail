@@ -143,7 +143,8 @@ export function responseStats(state, data, retries, now, started = 0, toolName) 
     } else status = "running";
   } else if (state === "monitoring") status = "background";
   else if (state === "wait") status = "confirm";
-  else if (state === "fail") status = "unfinished";
+  else if (state === "fail") status = "failed";
+  else if (["interrupted", "unknownResult", "cancelled", "superseded"].includes(state)) status = state;
   else if (state === "done" && last && now - last.time < 300000)
     status = last.ms >= 5000 ? "slowFirst" : "normal";
   return {

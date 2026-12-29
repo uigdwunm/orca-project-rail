@@ -64,6 +64,7 @@ function preferencesV2(data) {
   return {
     projects, projectOrder: order(data.projectOrder),
     bots: { folded: data.bots?.folded === true },
+    ...((data.unassignedFolded ?? projects["rail:unassigned"]?.folded) === true && { unassignedFolded: true }),
   };
 }
 
@@ -84,8 +85,9 @@ export async function readLayout(storage) {
   return { preferences, migrate: record(legacy) };
 }
 
-function writeLayout(storage, { projectOrder, projects, bots }) {
-  return storage?.set("layoutV2", { version: 2, projectOrder, projects, bots });
+function writeLayout(storage, { projectOrder, projects, bots, unassignedFolded }) {
+  return storage?.set("layoutV2", { version: 2, projectOrder, projects, bots,
+    ...(unassignedFolded !== undefined && { unassignedFolded }) });
 }
 
 export function createLayoutWriter(storage, warn) {

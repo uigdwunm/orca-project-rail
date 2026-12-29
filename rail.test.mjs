@@ -149,6 +149,20 @@ test("状态汇总区分已读、未读、运行、等待与失败", () => {
   for (const outcome of ["failure", "failed"])
     assert.equal(stateOf({ state: "done", mainAgent: { outcome } }), "fail");
 });
+test("主对话结束结果优先于未读与中断标记，保留旧版待确认状态", () => {
+  for (const [outcome, expected] of [
+    ["failure", "fail"], ["interruption", "interrupted"], ["unconfirmed", "unknownResult"],
+    ["cancellation", "cancelled"], ["superseded", "superseded"],
+  ]) {
+    const status = { state: "done", interrupted: true, mainAgent: { state: "done", outcome } };
+    for (const unread of [true, false]) assert.equal(stateOf(status, 0, unread), expected);
+  }
+  assert.equal(stateOf({ state: "unconfirmed" }), "wait");
+  assert.equal(stateOf({ state: "interrupted" }), "interrupted");
+  assert.equal(stateOf({ state: "done", interrupted: true }), "interrupted");
+  assert.equal(stateOf({ state: "working", mainAgent: { state: "working" } }), "run");
+});
+
 test("后台服务保留上轮耗时，清除等待告警和网络探测，重新提问后恢复计时", async () => {
   const { call, tabs } = fixture();
   const started = 100000;
@@ -562,7 +576,7 @@ test("面板事件触发查询，合并突发通知并补查读取期间的事�
   assert.equal(snapshotInput.workspaceChanged, true);
   assert.equal(snapshotInput.poll, true);
   assert.deepEqual(JSON.parse(JSON.stringify(snapshotInput.events)),
-    [{ id: "orca-id", workspace: "folder:one", state: "failed", receivedAt: 80, stateStartedAt: 70 }]);
+    [{ id: "orca-id", workspace: "folder:one", state: "done", outcome: "failure", receivedAt: 80, stateStartedAt: 70 }]);
   await poll.fn();
   assert.equal(snapshotInput.events.length, 0);
   assert.equal(snapshotInput.workspaceChanged, false);
@@ -1496,6 +1510,13 @@ function navigationFixture(count, loadTasks, loadUsage, storage) {
   };
 }
 
+test("快捷键跳过等待中的异常标签，仍能切到正常对话", async () => {
+  const { tabs, handlers, activations } = navigationFixture(3);
+  Object.assign(tabs[1], { id: null, tabError: "duplicateTab", chatStatus: { state: "waiting" } });
+  assert.equal(await handlers.nextUnread(), "Chat switched");
+  assert.deepEqual(activations, ["2"]);
+});
+
 test("布局未读完时前进和后退直接按默认顺序导航", async () => {
   const pending = Promise.withResolvers();
   const { handlers, activations } = navigationFixture(2, undefined, async () => [], {
@@ -1735,6 +1756,26 @@ test("每次重选最早等待的对话，允许立即切回，处理后再选�
   assert.deepEqual(activations, ["4", "3", "4", "5", "2", "6"]);
 });
 
+test("快捷键依次选择等待、正常未读、最早异常、运行，跳过已取消和已替代", async () => {
+  const { handlers, tabs, activations } = navigationFixture(9);
+  const done = (outcome, stateStartedAt) => ({ state: "done", mainAgent: { outcome, stateStartedAt } });
+  tabs[0].chatStatus = { state: "idle" };
+  tabs[1].chatStatus = done("cancellation", 1);
+  tabs[2].chatStatus = done("superseded", 2);
+  tabs[3].chatStatus = { state: "working", stateStartedAt: 3 };
+  tabs[4].chatStatus = done("failure", 6);
+  tabs[5].chatStatus = done("interruption", 5);
+  tabs[6].chatStatus = done("unconfirmed", 4);
+  tabs[7].chatStatus = done("success", 7);
+  tabs[8].chatStatus = { state: "waiting", stateStartedAt: 8 };
+  for (const id of [8, 7, 6, 5, 4, 3]) {
+    assert.equal(await handlers.nextUnread(), "Chat switched");
+    assert.equal(activations.at(-1), String(id));
+    tabs[id].chatStatus = done("success", 0);
+  }
+  assert.equal(await handlers.nextUnread(), "No eligible chat");
+});
+
 test("完成未读按顺序循环，连续回退跳过关闭项，失败保留历史", async () => {
   const { handlers, tabs, activations, focus, setFailure } = navigationFixture(5);
   tabs[1].chatStatus = { state: "working" };
@@ -1750,8 +1791,8 @@ test("完成未读按顺序循环，连续回退跳过关闭项，失败保留�
   assert.equal(await handlers.previousChat(), "No previous chat");
   tabs[2].chatStatus = { state: "failed" };
   tabs[0].chatStatus = { state: "interrupted" };
-  assert.equal(await handlers.nextUnread(), "No eligible chat");
-  assert.deepEqual(activations, ["0", "3", "4"]);
+  assert.equal(await handlers.nextUnread(), "Chat switched");
+  assert.deepEqual(activations, ["0", "3", "4", "1"]);
 });
 
 test("观察到的手动切换只保留最近 20 步，回退不产生新的前进记录", async () => {
@@ -1887,9 +1928,13 @@ test("工作区和对话默认留三项，保留选中、运行、未读和待�
   assert.deepEqual(ids(groups, rows[3]), [2, 3, 4, 5, 6, 7, 8]);
   rows[1].state = "run";
   assert.deepEqual(ids(groups), [1, 2, 4, 5, 6, 7, 8]);
+  const ended = ["read", "cancelled", "superseded", "fail", "interrupted", "unknownResult"]
+    .map((state, id) => ({ state, id }));
+  assert.deepEqual(ids(ended), [3, 4, 5]);
+  assert.deepEqual(ids(ended, ended[1]), [1, 3, 4, 5]);
 });
 
-test("选中的紧凑行滚出上下边界时贴边，滚回或取消选中后归位", () => {
+test("空闲对话仅在选中时贴边，切走后归位，进入工作状态后自动贴边", () => {
   const container = () => ({
     children: [],
     style: { setProperty() {} },
@@ -1899,27 +1944,39 @@ test("选中的紧凑行滚出上下边界时贴边，滚回或取消选中后�
       entry.parentNode = this;
     },
   });
-  let top = 20, selected = true;
+  let top = 20;
   const slot = container();
   slot.isConnected = true;
-  slot.entry = { parentNode: slot };
+  const classes = new Set();
+  slot.classList = { toggle: (key, on) => on ? classes.add(key) : classes.delete(key) };
+  const node = { getAttribute() {}, setAttribute() {}, classList: { toggle() {} }, querySelector: () => node };
+  slot.entry = { ...node, firstElementChild: node, parentNode: slot };
   slot.children.push(slot.entry);
   slot.getBoundingClientRect = () => ({ top, bottom: top + 36 });
   const upper = container(), lower = container();
   const tree = {
     children: [],
-    querySelectorAll: selector => selected && selector.includes(".selected") ? [slot] : [],
+    querySelectorAll: selector => [...classes].some(key => selector.includes("." + key)) ? [slot] : [],
   };
   const elements = { "#tree": tree, "#upper": upper, "#lower": lower,
     ".rail-top": { getBoundingClientRect: () => ({ bottom: 80 }) } };
-  const { render, syncEdges } = runInNewContext(script.replace("void init();",
-    "({render, syncEdges});"), {
+  const { update, syncEdges } = runInNewContext(script.replace("void init();", `
+    bindResponse = updateTokens = reconcile = () => {};
+    ({ syncEdges, update(slot, state, selected) {
+      const chat = { state, name: "New chat" };
+      active = selected ? chat : null;
+      updateRow({ firstElementChild: slot }, chat, { unassigned: true }, {});
+      render();
+    } });
+  `), {
     document: { querySelector: s => elements[s] ?? {}, addEventListener() {} },
     window: { addEventListener() {} },
     ResizeObserver: class { observe() {} },
     Node: { TEXT_NODE: 3 }, innerHeight: 500,
   });
-  render();
+  update(slot, "idle", false);
+  assert.equal(slot.entry.parentNode, slot);
+  update(slot, "idle", true);
   assert.equal(slot.entry.parentNode, upper);
   top = 200;
   syncEdges();
@@ -1927,8 +1984,13 @@ test("选中的紧凑行滚出上下边界时贴边，滚回或取消选中后�
   top = 510;
   syncEdges();
   assert.equal(slot.entry.parentNode, lower);
-  selected = false;
-  render();
+  update(slot, "idle", false);
+  assert.equal(slot.entry.parentNode, slot);
+  for (const state of ["run", "monitoring", "wait", "new", "fail", "interrupted", "unknownResult"]) {
+    update(slot, state, false);
+    assert.equal(slot.entry.parentNode, lower, state);
+  }
+  update(slot, "read", false);
   assert.equal(slot.entry.parentNode, slot);
 });
 
@@ -2150,7 +2212,7 @@ test("侧栏按宿主首次回复的语言显示，其他语言默认英文，�
     const root = {}, tree = { dataset: {}, style: { setProperty() {} } };
     const api = await runInNewContext(script.replace("void init();", `
       setOverview = syncClock = refresh = refreshOverview = () => {};
-      init().then(() => ({ rowSummary, message, closeButton, projectLabel, tr }));
+      init().then(() => ({ rowSummary, message, closeButton, projectLabel, tr, createRow, updateRow, updateAgent }));
     `), {
       orca, setInterval() {}, window: { addEventListener() {} },
       ResizeObserver: class { observe() {} },
@@ -2168,10 +2230,39 @@ test("侧栏按宿主首次回复的语言显示，其他语言默认英文，�
       assert.equal(/\p{Script=Han}/u.test(text), chinese);
     }
     const running = response => api.rowSummary({ state: "run", response }, 40000);
+    for (const [state, zh, en, tone] of [
+      ["fail", "执行失败", "Failed", "critical"], ["interrupted", "已中断", "Interrupted", "critical"],
+      ["unknownResult", "结果未知", "Outcome unknown", "warn"], ["cancelled", "已取消", "Cancelled", ""],
+      ["superseded", "已替代", "Superseded", ""],
+    ]) {
+      const summary = api.rowSummary({ state }, 40000);
+      assert.equal(summary.state, chinese ? zh : en);
+      assert.equal(summary.tone, tone);
+    }
     assert.equal(running({ status: "output", speed: 12 }).detail, "12 tok/s");
     assert.equal(running({ status: "retrying", attempt: 3 }).state, chinese ? "重试 3" : "Retry 3");
     assert.equal(running({ status: "waiting", waiting: 1000 }).state, chinese ? "疑似卡住" : "Possibly stuck");
     assert.equal(api.closeButton({ backgroundSession: "s" }).title, chinese ? "从导航中移除" : "Remove from rail");
+    const element = () => ({ getAttribute() {}, setAttribute(k, v) { this[k] = v; } });
+    const child = element(), fields = { ".cut": element(), small: element(), ".tokens": element() };
+    child.querySelector = key => fields[key];
+    api.updateAgent(child, { name: "Research", state: "working", tokens: null, model: "Model A", startedAt: 100 }, 0);
+    assert.equal(fields.small.textContent, chinese ? "工作中" : "Working");
+    assert.equal(fields[".tokens"].textContent, "—");
+    assert.match(child.title, /Model A/);
+    assert.match(child.title, chinese ? /开始于/ : /Started/);
+    api.updateAgent(child, { name: "Research", state: "unverifiable", tokens: 25 }, 0);
+    assert.equal(fields.small.textContent, chinese ? "无法确认" : "Unverified");
+    assert.equal(fields[".tokens"].textContent, "25");
+    assert.doesNotMatch(child.title, /Model A/);
+    const broken = { name: "Chat A", tabError: "duplicateTab" };
+    const row = api.createRow(broken);
+    api.updateRow(row, broken);
+    assert.equal(row["aria-disabled"], "true");
+    assert.equal(row.dataset.act, undefined);
+    assert.match(row.textContent, /Chat A/);
+    assert.match(row.title, chinese ? /共用一个标签 ID/ : /share a tab ID/);
+    assert.match(row.title, chinese ? /自动重试/ : /retry/);
     assert.equal(api.projectLabel({ name: "工作中" }), "工作中");
     assert.equal(api.message("Bot 工作区已变更，请刷新"), chinese ? "Bot 工作区已变更，请刷新" : "Bot workspace changed. Please refresh.");
     assert.equal(api.message("机器人 后台对话刷新失败（EIO）"), chinese ? "机器人 后台对话刷新失败（EIO）" : "机器人 — Background chat refresh failed (EIO)");
@@ -2285,6 +2376,18 @@ test("切换诊断经过后台刷新仍保留，下次操作开始时清除", as
   assert.equal(diagnostic.textContent, "");
 });
 
+test("侧栏警告悬停显示兼容性详情，恢复后清除文字和提示", () => {
+  const error = {};
+  const alert = runInNewContext(script.slice(script.indexOf("  function alertUser("),
+    script.indexOf("  const request = (name")) + "alertUser", { $: () => error });
+  alert("聊天标签布局暂不可用", "实时标签接口  异常 · 接口不存在\n备用标签读取  SQLite 布局读取失败");
+  assert.equal(error.textContent, "聊天标签布局暂不可用");
+  assert.match(error.title, /接口不存在/);
+  alert("");
+  assert.equal(error.title, "");
+  assert.equal(error.textContent, "");
+});
+
 test("日志按需读取，剪贴板受限时选中全部文本，重新打开获取新快照", async () => {
   const part = script.slice(script.indexOf("  const logs ="), script.indexOf("  const temporarilyOpen"));
   const nodes = new Map(), $ = key => {
@@ -2295,8 +2398,9 @@ test("日志按需读取，剪贴板受限时选中全部文本，重新打开�
   $("#logs").showModal = () => {};
   $("#logs-text").focus = () => {};
   $("#logs-text").select = () => { selected = true; };
-  runInNewContext(part, { $, tr: key => key, request: async name => {
+  runInNewContext(part, { $, zh: true, tr: key => key, request: async (name, input) => {
     assert.equal(name, "diagnostics");
+    assert.equal(input.zh, true);
     return "log " + ++reads;
   }, navigator: { clipboard: { writeText: async value => {
     if (reads > 1) throw Error("blocked");
@@ -2304,6 +2408,7 @@ test("日志按需读取，剪贴板受限时选中全部文本，重新打开�
   } } } });
   assert.equal(reads, 0);
   await $("#logs-open").onclick();
+  assert.equal($("#logs-text").scrollTop, 0);
   assert.equal(copied, undefined);
   await $("#logs-copy").onclick();
   assert.equal(copied, "log 1");
@@ -2313,4 +2418,36 @@ test("日志按需读取，剪贴板受限时选中全部文本，重新打开�
   assert.equal($("#logs-text").value, "log 2");
   assert.equal(selected, true);
   assert.equal($("#logs-status").textContent, "manualCopy");
+});
+
+test("无归属对话按 thread-home 分组，排除同名项目、普通文件夹和浮动工作区，保留真实工作区统计", async () => {
+  const group = "folder-workspace:thread-home-one";
+  const worktrees = [
+    ["regular", "home"], ["folder:a", group], ["folder:b", group],
+    ["folder:c", "folder-workspace:other"], ["global-floating-terminal", "global-floating-terminal"],
+  ].map(([worktreeId, repoId]) => ({ worktreeId, repoId, displayName: "Home", agents: [] }));
+  const snapshots = [];
+  const usage = usageTracker(async () => [{ session: "folder:a", workspace: "folder:a", thread: "t", tokens: 17 }]);
+  await usage.refresh();
+  const read = makeReader(async method => {
+    if (method === "repo.list") return { repos: [{ id: "home", displayName: "Home" }] };
+    if (method === "worktree.ps") return { worktrees };
+    if (method === "chat.inventory") return { complete: true, snapshots };
+    throw Error(method);
+  }, { usage });
+  assert.deepEqual((await read()).projects.map(p => p.name), ["Home"]);
+  for (const { worktreeId: worktree } of worktrees)
+    snapshots.push({ worktree, tabs: [{ id: "tab-" + worktree, sessionId: worktree, type: "agent-session" }] });
+  const { projects, unassigned: section } = await read();
+  assert.equal(projects.length, 1);
+  const [home] = projects;
+  assert.equal(section.unassigned, true);
+  assert.deepEqual(section.items.map(w => w.key), ["folder:a", "folder:b"]);
+  assert.equal(section.tokens, 17);
+  assert.equal(section.items[0].items[0].tokens, 17);
+  assert.deepEqual(home.items.map(w => w.key), ["regular"]);
+  worktrees[1].repoId = "home";
+  const moved = await read();
+  assert.deepEqual(moved.unassigned.items.map(w => w.key), ["folder:b"]);
+  assert.deepEqual(moved.projects[0].items.map(w => w.key), ["regular", "folder:a"]);
 });

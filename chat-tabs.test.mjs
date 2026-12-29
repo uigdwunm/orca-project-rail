@@ -39,6 +39,90 @@ async function profile(t) {
   layout.close();
 }
 
+test("兼容性摘要区分实时标签异常和备用读取，回退成功保持安静，恢复后清除警告", async t => {
+  await profile(t);
+  const host = process.env.ORCA_APP_VERSION;
+  delete process.env.ORCA_APP_VERSION;
+  t.after(() => { if (host !== undefined) process.env.ORCA_APP_VERSION = host; });
+  paths.client = join(paths.profile, "client.cjs");
+  await writeFile(paths.client, `exports.RuntimeClient = class {
+    async call(method) {
+      if (method === "window.list" && exports.windows)
+        return { result: { windows: [{ live: true, windowKey: "main", claims: [] }] } };
+      if (method === "session.tabs.listAll" && exports.data) return { result: exports.data };
+      throw Object.assign(Error("private-user private-path"), { code: exports.code });
+    }
+  }`);
+  const { default: client } = await import(paths.client);
+  client.code = "unknown_method";
+  let failWindow = false, failWorkspace = false, versions = 0;
+  const call = runtime(null, async (_, args) => {
+    if (args[0] === "--version") {
+      versions++;
+      return { stdout: "1.4.326\n" };
+    }
+    const results = {
+      window: { windows: [{ live: true, windowKey: "main", claims: [] }] },
+      agent: { agents: [agent("a")], truncated: false },
+      repo: { repos: [{ id: "p", displayName: "private-repo", addedAt: 1 }] },
+      worktree: { worktrees: [{ repoId: "p", worktreeId: "w", isActive: true, isArchived: false, agents: [] }] },
+    };
+    if (args[0] === "window" && failWindow) throw Error("private-path");
+    if (args[0] === "worktree" && failWorkspace) return { stdout: '{"result":{}}' };
+    return { stdout: JSON.stringify({ result: results[args[0]] }) };
+  });
+  const { windowNavigation } = await import("./window-navigation.mjs");
+  const handlers = {};
+  const stop = register({ panels: { handle: (k, fn) => handlers[k] = fn, post() {} } }, call,
+    async () => [],
+    undefined, { windows: windowNavigation(call) });
+  t.after(stop);
+  const read = () => handlers.snapshot({ zh: true });
+  const summary = async () => (await handlers.diagnostics({ zh: true })).split("\n\n")[0];
+  assert.equal(versions, 0);
+  assert.match(await summary(), /^Orca 1\.4\.326 .*Project Rail[\s\S]*实时标签.*未检查/);
+  assert.equal((await read()).warning, "");
+  await new Promise(resolve => setImmediate(resolve));
+  const fallback = await summary();
+  assert.match(fallback, /工作区列表.*正常/);
+  assert.match(fallback, /实时标签.*接口不存在/);
+  assert.match(fallback, /备用标签.*正常.*SQLite/);
+  assert.match(fallback, /窗口定位.*CLI.*接口不存在/);
+  assert.match(fallback, /Token 统计.*正常/);
+  assert.doesNotMatch(await handlers.diagnostics(), /private-|tab-a/);
+  client.code = "runtime_timeout";
+  await read();
+  assert.match(await summary(), /实时标签.*超时/);
+  client.data = { renamed: [] };
+  await read();
+  assert.match(await summary(), /实时标签.*格式/);
+  await rename(join(paths.profile, "profiles"), join(paths.profile, "offline"));
+  failWindow = true;
+  const broken = await read();
+  assert.match(broken.warning, /聊天标签布局暂不可用/);
+  assert.match(broken.warning, /窗口定位/);
+  assert.match(broken.warningDetails, /实时标签.*格式/);
+  assert.match(broken.warningDetails, /备用标签.*布局/);
+  assert.doesNotMatch(broken.warningDetails, /private-|tab-a/);
+  client.data = { snapshots: [{ worktree: "w", activeTabId: "tab-a",
+    tabs: [{ id: "tab-a", sessionId: "a", type: "agent-session" }] }] };
+  client.windows = true;
+  assert.equal((await read()).warning, "");
+  assert.equal((await read()).warningDetails, undefined);
+  const ok = await summary();
+  assert.match(ok, /实时标签.*正常/);
+  assert.match(ok, /备用标签.*未使用/);
+  assert.match(ok, /窗口定位.*正常/);
+  assert.doesNotMatch(ok, /异常|格式|超时/);
+  assert.match(await handlers.diagnostics(), /Live tabs.*OK/);
+  failWorkspace = true;
+  await assert.rejects(read(), /工作区快照格式无效/);
+  assert.match(await summary(), /工作区列表.*格式/);
+  failWorkspace = false;
+  assert.equal((await read()).warning, "");
+  assert.equal(versions, 1);
+});
+
 test("只读布局选择激活组，忽略历史标签，短期保留已确认的切换后重新校准", async t => {
   await profile(t);
   let time = 0;
@@ -60,6 +144,19 @@ test("只读布局选择激活组，忽略历史标签，短期保留已确认�
   assert.equal((await read()).activeTabId, "tab-a");
 });
 
+test("旧标签仍在数据库时按实时窗格核对会话，保留同列表的其他聊天", async t => {
+  await profile(t);
+  const read = () => chatInventory(true).read(async () => ({
+    agents: [agent("a"), { ...agent("b"), paneKey: "tab-b:0" }], truncated: false,
+  }));
+  const [frame] = (await read()).snapshots;
+  assert.deepEqual(frame.tabs.map(tab => tab.id), ["agent-session:a", "tab-b"]);
+  const db = new DatabaseSync(paths.sessions);
+  db.exec("INSERT INTO agent_session_tabs VALUES ('structured-agent-session-a','other')");
+  db.close();
+  assert.equal((await read()).snapshots[0].tabs[0].id, null);
+});
+
 test("配对查询按环境读取 CLI，不套用同 ID 的本机布局或转发消息", async t => {
   await profile(t);
   const call = runtime("paired host", async (_, args) => {
@@ -72,6 +169,99 @@ test("配对查询按环境读取 CLI，不套用同 ID 的本机布局或转发
   assert.ok(!JSON.stringify(result).includes("private"));
 });
 
+test("本机按工作区和会话采用实时标签，忽略旧选择、额外会话和其他主机，缺失时降级", async t => {
+  await profile(t);
+  const inventory = chatInventory(true);
+  const agents = [agent("a"), agent("b"), { ...agent("c"), worktreeId: "remote", hostId: "other" }];
+  const tabs = ["a", "b", "extra"].map(sessionId => ({
+    sessionId, type: "agent-session", id: "live-" + sessionId, title: "private-runtime-title",
+  }));
+  const frame = { worktree: "w", activeTabId: "live-b", tabs };
+  const read = async snapshots => inventory.read(async () => ({ agents, truncated: false }), {},
+    async () => ({ snapshots }));
+  inventory.remember("w", "live-a");
+  const data = await read([frame, { worktree: "remote", activeTabId: "wrong",
+    tabs: [{ id: "wrong", type: "agent-session", sessionId: "c" }] }]);
+  assert.deepEqual(data.snapshots[0].tabs.map(t => t.id), ["live-a", "live-b"]);
+  assert.equal(data.snapshots[0].activeTabId, "live-b");
+  assert.equal(data.snapshots[1].tabs[0].id, "agent-session:c");
+  assert.ok(!JSON.stringify(data).includes("private-runtime-title"));
+  for (const invalid of [[], [null], [frame, frame], [{ ...frame, tabs: null }]]) {
+    const fallback = (await read(invalid)).snapshots[0];
+    assert.equal(fallback.tabs[0].id, "agent-session:a");
+    assert.equal(fallback.activeTabId, "agent-session:a");
+  }
+});
+
+test("实时查询失败回到只读布局，重复或错配的实时标签不能用于关闭", async t => {
+  await profile(t);
+  const inventory = chatInventory(true);
+  const read = listTabs => inventory.read(async () => ({
+    agents: [agent("a"), agent("b")], truncated: false,
+  }), {}, listTabs);
+  const fallback = await read(async () => { throw Error("runtime_timeout"); });
+  assert.equal(fallback.snapshots[0].activeTabId, "agent-session:a");
+  const tabs = ["a", "b"].map(sessionId => ({ sessionId, type: "agent-session", id: "same" }));
+  const realtime = async () => ({ snapshots: [{ worktree: "w", activeTabId: tabs[0].id, tabs }] });
+  assert.ok((await read(realtime)).snapshots[0].tabs.every(t => t.id === null));
+  tabs[0].id = "agent-session:other";
+  assert.equal((await read(realtime)).snapshots[0].tabs[0].id, null);
+  tabs[0].id = "agent-session:a";
+  await rename(paths.sessions, paths.sessions + ".offline");
+  await rename(join(paths.profile, "profiles"), join(paths.profile, "offline"));
+  const live = await read(realtime);
+  assert.equal(live.tabIdsUnavailable, false);
+  assert.equal(live.layoutUnavailable, false);
+  assert.equal(live.snapshots[0].activeTabId, tabs[0].id);
+});
+
+test("跨区打开恢复旧对话时，实时标签优先于仍指向目标的数据库，补选一次", async t => {
+  await profile(t);
+  paths.client = join(paths.profile, "client.cjs");
+  await writeFile(paths.client, `exports.RuntimeClient = class {
+    async call(method, params, options) {
+      if (method !== "session.tabs.listAll" || !(options?.timeoutMs > 0)) throw Error("unexpected");
+      return { result: { snapshots: [exports.frame] } };
+    }
+  }`);
+  const { default: client } = await import(paths.client);
+  const tabs = ["a", "b"].map(sessionId => ({ sessionId, type: "agent-session", id: "agent-session:" + sessionId }));
+  const frame = client.frame = { worktree: "w", activeTabId: tabs[1].id, tabs };
+  // Persisted layout always points at A, including while the window shows B.
+  const db = new DatabaseSync(join(paths.profile, "profiles", "test-id", "profile-state.db"));
+  db.exec("UPDATE profile_state_document_parts SET payload=replace(payload,'tab-a','structured-agent-session-a')");
+  db.close();
+  const live = runtime(null, async () => ({ stdout: JSON.stringify({
+    result: { agents: [agent("a"), agent("b")], truncated: false },
+  }) }));
+  let workspace = "other";
+  const handlers = {}, activations = [];
+  const dispose = register({
+    panels: { handle: (k, f) => handlers[k] = f },
+    host: { call() {
+      workspace = "w";
+      frame.activeTabId = tabs[1].id;
+      return { opened: true };
+    } },
+  }, async (method, input) => {
+    if (method === "repo.list") return { repos: [{ id: "p" }] };
+    if (method === "worktree.ps") return { worktrees: [{ worktreeId: "w", repoId: "p", agents: [] }] };
+    if (method === "client.workspace") return { hostId: "local", workspaceKey: workspace };
+    if (method === "session.tabs.activate") {
+      activations.push(input.tabId);
+      frame.activeTabId = input.tabId;
+      return structuredClone(frame);
+    }
+    return live(method, input);
+  });
+  t.after(dispose);
+  await handlers.snapshot();
+  const selected = await handlers.action({ op: "select", project: "p", workspace: "w", tab: tabs[0].id });
+  assert.equal(selected.ok, true, selected.error);
+  assert.equal(frame.activeTabId, tabs[0].id);
+  assert.deepEqual(activations, [tabs[0].id, tabs[0].id]);
+});
+
 test("无本机布局时使用可核对的窗格标识，拒绝截断、错误和不明确的数据", async t => {
   await profile(t);
   await writeFile(join(paths.profile, "orca-profile-index.json"), '{"activeProfileId":"../other"}');
@@ -80,9 +270,62 @@ test("无本机布局时使用可核对的窗格标识，拒绝截断、错误�
   assert.equal(data.layoutUnavailable, true);
   assert.equal(data.snapshots[0].tabs[0].id, "agent-session:new");
   await assert.rejects(read({ agents: [], truncated: true }), /不完整/);
-  await assert.rejects(read({ agents: [agent("a")], truncated: false }), /无法识别/);
-  await assert.rejects(read({ agents: [null], truncated: false }), /记录无效/);
-  await assert.rejects(read({ agents: [{ ...agent("new"), paneKey: "wrong" }], truncated: false }), /无法识别/);
+  const partial = await read({ agents: [null, { ...agent("a"), paneKey: agent("b").paneKey },
+    { ...agent("new"), paneKey: "wrong" }, agent("ok")], truncated: false });
+  assert.equal(partial.skipped, 1);
+  assert.deepEqual(partial.snapshots[0].tabs.map(t => t.id), [null, null, "agent-session:ok"]);
+});
+
+test("冲突标签双方均不可操作，其他对话保留，刷新后自行恢复", async t => {
+  await profile(t);
+  const db = new DatabaseSync(paths.sessions);
+  db.exec("INSERT INTO agent_session_tabs VALUES ('tab-a','b')");
+  db.close();
+  const inventory = chatInventory(true);
+  const read = async paneKey => (await inventory.read(async () => ({
+    agents: [{ ...agent("a"), paneKey: "tab-a:0" }, { ...agent("b"), paneKey }, agent("ok")],
+    truncated: false,
+  }))).snapshots[0].tabs;
+  const tabs = await read("tab-a:1");
+  assert.deepEqual(tabs.map(t => t.id), [null, null, "agent-session:ok"]);
+  assert.ok(tabs.slice(0, 2).every(t => t.tabError === "duplicateTab"));
+  assert.deepEqual((await read("tab-b:1")).map(t => t.id), ["tab-a", "tab-b", "agent-session:ok"]);
+});
+
+test("异常行不进入最近关闭，正常行仍可切换，缺失身份只提示数量", async t => {
+  const handlers = {}, activated = [], inventory = chatInventory(false);
+  let agents = [agent("a"), agent("b")];
+  const dispose = register({
+    panels: { handle: (k, f) => handlers[k] = f },
+    storage: { get() {}, set() {} },
+  }, async (method, input) => {
+    if (method === "repo.list") return { repos: [{ id: "p", displayName: "P" }] };
+    if (method === "worktree.ps") return { worktrees: [{ worktreeId: "w", repoId: "p", agents: [], isActive: true }] };
+    if (method === "chat.inventory") return inventory.read(async () => ({ agents, truncated: false }));
+    if (method === "session.tabs.activate") {
+      activated.push(input.tabId);
+      inventory.remember("w", input.tabId);
+      return { activeTabId: input.tabId };
+    }
+    throw Error(method);
+  });
+  t.after(dispose);
+  await handlers.snapshot();
+  agents = [{ ...agent("a"), paneKey: "wrong" }, agent("b")];
+  const p = (await handlers.snapshot()).projects[0];
+  assert.deepEqual(p.recent, []);
+  const row = p.items[0].items.find(t => t.sessionId === "a");
+  assert.equal(row.tabError, "unmatchedTab");
+  const select = tab => handlers.action({ op: "select", project: "p", workspace: "w", tab });
+  assert.equal((await select(row.key)).ok, false);
+  assert.equal((await select("agent-session:b")).ok, true);
+  assert.deepEqual(activated, ["agent-session:b"]);
+  agents = [agents[0]];
+  assert.deepEqual((await handlers.snapshot()).projects[0].recent.map(r => r.session), ["b"]);
+  agents = [null, agent("b")];
+  const partial = await handlers.snapshot();
+  assert.match(partial.warning, /1/);
+  assert.deepEqual(partial.projects[0].recent, []);
 });
 
 test("最后一个聊天消失时，缺失的主机不记关闭，完整列表才确认关闭", async t => {
@@ -216,4 +459,29 @@ test("标签数据库暂时打不开时等待原文件恢复，不创建空数�
   const [result] = await Promise.all([pending, restore]);
   assert.equal(result.tabIdsUnavailable, false);
   assert.equal(result.snapshots[0].activeTabId, "tab-a");
+});
+
+test("未发消息的原生标签补入无归属和普通工作区，CLI 后续返回时不重复", async () => {
+  const inventory = chatInventory(true);
+  const agents = [agent("a")];
+  const frame = (worktree, sessionId) => ({
+    worktree, activeTabId: "agent-session:" + sessionId,
+    tabs: [{ id: "agent-session:" + sessionId, type: "agent-session", sessionId, title: "New thread",
+      lastAssistantMessage: "private" }, { type: "terminal", id: "term" }],
+  });
+  const folder = frame("folder:home", "blank"), normal = frame("w", "other");
+  normal.tabs.push({ id: "agent-session:a", type: "agent-session", sessionId: "a" });
+  const read = async () => inventory.read(async () => ({ agents, truncated: false }), {},
+    async () => ({ snapshots: [folder, normal] }));
+  const first = await read();
+  const home = first.snapshots.find(f => f.worktree === "folder:home");
+  assert.equal(home.activeTabId, "agent-session:blank");
+  assert.equal(home.tabs[0].title, "New thread");
+  assert.deepEqual(first.snapshots.find(f => f.worktree === "w").tabs.map(t => t.sessionId), ["a", "other"]);
+  assert.ok(!JSON.stringify(first).includes("private"));
+  const unavailable = await inventory.read(async () => ({ agents, truncated: false }), {},
+    async () => { throw Error("runtime_timeout"); });
+  assert.equal(unavailable.snapshots.find(f => f.worktree === folder.worktree).missingIdentity, true);
+  agents.push({ ...agent("blank"), worktreeId: folder.worktree });
+  assert.equal((await read()).snapshots.find(f => f.worktree === folder.worktree).tabs.length, 1);
 });

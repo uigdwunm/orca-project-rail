@@ -1,6 +1,20 @@
-import { existsSync } from "node:fs";
+import fs from "node:fs";
 import { homedir } from "node:os";
 import { posix, win32 } from "node:path";
+
+function usableCli(command, path) {
+  if (typeof command !== "string" || !path.isAbsolute(command) || command.includes("\0")) return false;
+  // A drive-relative root such as \bin\orca.exe depends on the worker's current drive.
+  if (path === win32 && path.parse(command).root.length === 1) return false;
+  try {
+    if (!fs.statSync(command).isFile()) return false;
+    fs.accessSync(command, fs.constants.X_OK);
+    return true;
+  } catch {
+    // A stale launcher may disappear during an update. Use the bundled path.
+    return false;
+  }
+}
 
 // Packaged workers run under Electron or resources/runtime/bun-aot/orca-runtime.
 export function orcaPaths(platform, executable, env, home) {
@@ -17,7 +31,8 @@ export function orcaPaths(platform, executable, env, home) {
       : path.join(env.XDG_CONFIG_HOME || path.join(home, ".config"), "orca"));
   return {
     client: path.join(resources, "app.asar.unpacked", "out", "cli", "runtime", "client.js"),
-    cli: path.join(resources, "bin", windows ? "orca.exe" : platform === "darwin" ? "orca" : "orca-ide"),
+    cli: usableCli(env.ORCA_CLI_COMMAND, path) ? env.ORCA_CLI_COMMAND
+      : path.join(resources, "bin", windows ? "orca.exe" : platform === "darwin" ? "orca" : "orca-ide"),
     profile,
     sessions: path.join(profile, "agent-session-domain.db"),
     orchestration: path.join(profile, "orchestration.db"),
@@ -44,7 +59,7 @@ export class ModuleDiagnostic extends Error {
     const name = spec && !/[?#@]|:\/\//.test(spec) ? win32.basename(spec) : "";
     const safe = /^[a-z0-9_][a-z0-9._-]{0,63}$/i.test(name) ? name : "?";
     super([stage, method, cause.code, safe, process.platform + "/" + engine,
-      root + "/resources/" + (location?.[1] ?? "…"), existsSync(client) ? "file OK" : "file missing"].join(" · "), { cause });
+      root + "/resources/" + (location?.[1] ?? "…"), fs.existsSync(client) ? "file OK" : "file missing"].join(" · "), { cause });
   }
 }
 

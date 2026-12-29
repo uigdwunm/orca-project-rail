@@ -100,7 +100,8 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
         restore: () => action("restore", projects[0], projects[0].items[0], projects[0].recent[0]),
         init, refresh, settled: () => refreshed,
         displayed: () => [bots.fold, projects[0].fold, ...projects[0].items.map(w => [w.key, w.fold])],
-        id: key => key === "bots" ? bots.id : key === "p" ? projects[0].id :
+        sectionState: () => sections().map(s => [s.name, s.fold]),
+        id: key => key === "unassigned" ? unassigned.id : key === "bots" ? bots.id : key === "p" ? projects[0].id :
           projects[0].items.find(w => w.key === key).id,
         tree, document, chat: () => projects[0].items[0].items[0],
         idCount: () => ids.size,
@@ -189,6 +190,7 @@ function panel(initial, repos = [{ id: "p", displayName: "P" }], { readGate, wri
         api.tree.onpointerup(pointer);
         await Promise.allSettled([response]);
       },
+      sectionState: () => structuredClone(api.sectionState()),
       order: () => structuredClone(api.order()),
       async arrow({ project, workspace }, key) {
         const id = workspace ? api.id(workspace) : api.projectId(project);
@@ -798,3 +800,64 @@ for (const mode of ["项目隐藏", "其他工作区缺少标签快照"]) {
     assert.equal(p.chatId("b"), retained);
   });
 }
+
+test("跨区切换中保留最后点击的对话，连续点击同一目标不重复切换", async t => {
+  const p = panel();
+  t.after(p.dispose);
+  await p.show(["a", "b", "c"], true);
+  await p.init();
+  const gate = Promise.withResolvers(), requests = [];
+  const request = p.channel.request;
+  p.channel.request = async (name, input) => {
+    if (name === "action") {
+      requests.push(input.tab);
+      await gate.promise;
+    }
+    return request(name, input);
+  };
+  const first = p.select("a");
+  await p.select("b");
+  await p.select("c");
+  await p.select("c");
+  assert.deepEqual(requests, ["a"]);
+  gate.resolve();
+  await first;
+  assert.deepEqual(requests, ["a", "c"]);
+});
+
+test("空列表保留无归属对话和 Bots，两个分组可各自折叠", async t => {
+  const handlers = {};
+  const dispose = register({ storage: { get() {}, set() {} },
+    panels: { handle: (key, fn) => handlers[key] = fn, post() {} },
+  }, async method => {
+    if (method === "repo.list") return { repos: [] };
+    if (method === "worktree.ps") return { worktrees: [] };
+    if (method === "chat.inventory") return { snapshots: [] };
+    throw Error(method);
+  });
+  t.after(dispose);
+  const data = await handlers.snapshot();
+  assert.deepEqual(data.unassigned.items, []);
+  assert.deepEqual(data.bots.items, []);
+  assert.deepEqual(data.projects, []);
+  const fold = await handlers.layout({ type: "setUnassignedFold", folded: true, operationId: "fold" });
+  assert.ok(fold.ok);
+  const after = await handlers.snapshot();
+  assert.equal(after.unassigned.fold, true);
+  assert.equal(after.bots.fold, false);
+});
+
+test("面板在没有对话时仍把无归属对话和 Bots 放在项目之前，折叠互不影响", async t => {
+  const p = panel();
+  t.after(p.dispose);
+  await p.show([], true);
+  await p.init();
+  assert.deepEqual(p.sectionState(), [["无归属对话", false], ["Bots", false], ["P", false]]);
+  await p.fold("unassigned");
+  await p.refresh();
+  assert.deepEqual(p.sectionState(), [["无归属对话", true], ["Bots", false], ["P", false]]);
+  await p.fold("bots");
+  await p.fold("unassigned");
+  await p.refresh();
+  assert.deepEqual(p.sectionState(), [["无归属对话", false], ["Bots", true], ["P", false]]);
+});

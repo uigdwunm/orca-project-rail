@@ -32,13 +32,14 @@ function fixture(t) {
         return { focused: false, sessionId: m.session };
       }
       if (method === "repo.list") return { repos: [{ id: "p", displayName: "demo" }] };
+      const workspace = m.bot ? "folder:home" : m.workspace ?? "w";
       if (method === "worktree.ps") return {
-        worktrees: [{ worktreeId: m.bot ? "folder:home" : "w", repoId: m.repoId ?? "p",
+        worktrees: [{ worktreeId: workspace, repoId: m.repoId ?? "p",
           ...(m.bot && { botHome: true, bot: "日报" }), path: "/shared", isActive: m.active, agents: [] }],
         hostScope: { omittedHostIds: id === "local" ? ["runtime:a%2F1", "runtime:b"] : [] },
       };
       if (method === "chat.inventory") return { snapshots: m.missing ? [] : [{
-        worktree: m.bot ? "folder:home" : "w", activeTabId: m.open ? (m.tab ?? "tab") : null,
+        worktree: workspace, activeTabId: m.open ? (m.tab ?? "tab") : null,
         tabs: m.open ? [{ type: "agent-session", id: m.tab ?? "tab", sessionId: m.session,
           title: id, chatStatus: { state: m.state } }] : [],
       }] };
@@ -49,7 +50,7 @@ function fixture(t) {
         m.open = true;
         return { ok: true, workspaceId: "w", sessionId: "same" };
       }
-      assert.equal(params.worktree, "id:w");
+      assert.equal(params.worktree, "id:" + workspace);
       if (method === "worktree.activate") {
         await m.onOpen?.();
         return { activated: true, worktreeId: m.replyId ?? "w", hostWindow: "none" };
@@ -61,7 +62,7 @@ function fixture(t) {
       } else {
         assert.equal(method, "session.tabs.activate");
         if (m.onActivate) m.onActivate();
-        return m.reply ?? { activeTabId: params.tabId, worktree: "w",
+        return m.reply ?? { activeTabId: params.tabId, worktree: workspace,
           tabs: [{ id: params.tabId, sessionId: m.session }] };
       }
       return {};
@@ -644,7 +645,7 @@ test("诊断串联配对工作区、当前窗口、聊天和统计，不记录�
   assert.doesNotMatch(log, /private-user|secret-url|sensitive-value|runtime:b|rail-paired|same|shared|demo/);
   for (let i = 0; i < 130; i++) await handlers.overview({ host: "runtime:b" });
   const later = await handlers.diagnostics();
-  assert.ok(later.split("\n").length <= 121);
+  assert.equal(later.split("\n\n")[1].split("\n").length, 120);
   assert.doesNotMatch(later, /worktree.activate/);
 });
 
@@ -911,4 +912,22 @@ test("同主机概览和聊天统计并发时只查询一次插件列表，过�
   fail = false;
   assert.equal((await metrics.overview("runtime:a")).usage.today, 3);
   assert.equal(lists.length, 5);
+});
+
+test("不同配对主机的无归属对话合并显示，同名会话仍按原主机和工作区切换", async t => {
+  const { start, handlers, writes, a, b } = fixture(t);
+  for (const host of [a, b]) {
+    host.workspace = "folder:one";
+    host.repoId = "folder-workspace:thread-home-test";
+  }
+  const { unassigned: section } = await start();
+  assert.deepEqual(section.items.map(w => w.host).sort(), ["a/1", "b"]);
+  const w = section.items.find(w => w.host === "b");
+  const result = await handlers.action({
+    project: section.key, workspace: w.key, tab: w.items[0].key, op: "select",
+  });
+  assert.equal(result.ok, true, result.error);
+  assert.deepEqual(writes.map(([host, method]) => [host, method]), [
+    ["b", "session.tabs.activate"], ["local", "workspace.open"],
+  ]);
 });

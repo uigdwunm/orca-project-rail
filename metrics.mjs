@@ -16,9 +16,14 @@ export function metricsCommand(overview, read) {
     const workspaces = [], chats = [];
     function chat(workspace, t) {
       const { probeSince, ...response } = t.response ?? {};
+      // Version 1 peers require numeric counters. Keep unmatched children
+      // separate when a chat has both native and metered children.
+      const agents = (t.agents ?? []).filter(a => a.tokens != null);
+      const unmetered = agents.length ? t.agents.filter(a => a.tokens == null) : [];
       chats.push({
         workspace, session: t.sessionId, state: t.state, started: t.stateStartedAt,
-        ...counters(t), agents: t.agents ?? [], activeTasks: t.activeTasks ?? 0,
+        ...counters(t), agents, activeTasks: t.activeTasks ?? 0,
+        ...(unmetered.length && { unmetered }),
         ...(t.response && { response }),
       });
     }
@@ -45,6 +50,11 @@ function validParts(parts) {
 function validCounters(row) {
   return row && (row.tokens === null || count(row.tokens)) && validParts(row.parts);
 }
+function validAgent(a) {
+  return typeof a?.state === "string" && (a.name == null || typeof a.name === "string") &&
+    (a.type == null || typeof a.type === "string") && (a.model == null || typeof a.model === "string") &&
+    (a.startedAt == null || (count(a.startedAt) && a.startedAt <= 8.64e15));
+}
 function indexChats(data) {
   if (!validCounters(data.bots) || !Array.isArray(data.workspaces) || !Array.isArray(data.chats))
     throw Error("Invalid metrics");
@@ -55,8 +65,9 @@ function indexChats(data) {
   }
   for (const t of data.chats) {
     if (!validCounters(t) || typeof t.workspace !== "string" || typeof t.session !== "string" ||
-        !Array.isArray(t.agents) || !t.agents.every(a => count(a?.tokens) &&
-          (a.name == null || typeof a.name === "string") && typeof a.state === "string") ||
+        !Array.isArray(t.agents) || !t.agents.every(a => validAgent(a) && count(a.tokens)) ||
+        (t.unmetered !== undefined && (!Array.isArray(t.unmetered) ||
+          !t.unmetered.every(a => validAgent(a) && a.tokens === null))) ||
         (t.response && (typeof t.response.status !== "string" ||
           (t.response.trend != null && (!Array.isArray(t.response.trend) ||
             !t.response.trend.every(Number.isFinite))))))
@@ -166,7 +177,13 @@ export function remoteMetrics(connect, changed, now = Date.now) {
     function chat(data, workspace, row) {
       const t = data.chats.get(JSON.stringify([workspace, row.nativeSession ?? row.sessionId]));
       if (!t) return;
-      Object.assign(row, counters(t), { agents: t.agents });
+      Object.assign(row, counters(t));
+      if (t.agents.length) {
+        if (t.started === row.stateStartedAt && !row.agents?.some(a => a.state === "unverifiable"))
+          row.agents = t.agents.concat(t.unmetered ?? []);
+        else if (!row.agents?.length)
+          row.agents = t.agents.filter(a => a.state === "open" || a.state === "closed");
+      }
       if (t.started !== row.stateStartedAt) return;
       if (count(t.activeTasks) && t.activeTasks && ["read", "new"].includes(row.state)) {
         row.activeTasks = t.activeTasks;

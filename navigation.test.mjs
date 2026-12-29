@@ -259,3 +259,68 @@ test("本机快捷键复用刚读取的会话和完整回执，回退仍实时�
   assert.equal(steps.filter(m => m === "chat.inventory").length, 2);
   assert.equal(steps.filter(m => m === "session.tabs.activate").length, 2);
 });
+
+test("本机跨区预选回执仍指向旧对话时，核对目标身份再打开工作区并补选", async t => {
+  const handlers = {}, steps = [];
+  const tabs = ["old", "target"].map(sessionId => ({
+    id: "agent-session:" + sessionId, sessionId, type: "agent-session", chatStatus: { state: "idle" },
+  }));
+  let workspace = "elsewhere", activeTabId = tabs[0].id;
+  let replyTabs = tabs, replyWorkspace = "w", delayed = false, remaining = 0;
+  const dispose = register({
+    panels: { handle: (k, f) => handlers[k] = f },
+    host: { call(method) {
+      steps.push(method);
+      workspace = "w";
+      return { opened: true };
+    } },
+  }, async (method, params) => {
+    if (method === "repo.list") return { repos: [{ id: "p" }] };
+    if (method === "worktree.ps") return { worktrees: [{ worktreeId: "w", repoId: "p", agents: [] }] };
+    if (method === "chat.inventory") {
+      if (remaining && --remaining === 0) activeTabId = tabs[1].id;
+      return { snapshots: [{ worktree: "w", liveLayout: true, activeTabId, tabs }] };
+    }
+    if (method === "client.workspace") return { hostId: "local", workspaceKey: workspace };
+    if (method === "session.tabs.activate") {
+      steps.push("activate");
+      if (workspace === "w") {
+        if (delayed) remaining = delayed;
+        else activeTabId = params.tabId;
+      }
+      return { worktree: replyWorkspace, activeTabId: delayed ? tabs[0].id : activeTabId, tabs: replyTabs };
+    }
+    throw Error(method);
+  });
+  t.after(dispose);
+  await handlers.snapshot();
+  const select = () => handlers.action({ op: "select", project: "p", workspace: "w", tab: tabs[1].id });
+  replyTabs = [tabs[0], { ...tabs[1], sessionId: "replaced" }];
+  assert.equal((await select()).ok, false);
+  replyTabs = tabs;
+  replyWorkspace = "different";
+  assert.equal((await select()).ok, false);
+  assert.deepEqual(steps, ["activate", "activate"]);
+  steps.length = 0;
+  replyWorkspace = "w";
+  assert.equal((await select()).ok, true);
+  assert.equal(activeTabId, tabs[1].id);
+  assert.deepEqual(steps, ["activate", "workspace.open", "activate"]);
+
+  // Both replies can still show the former tab while the live window has switched.
+  steps.length = 0;
+  workspace = "elsewhere";
+  activeTabId = tabs[0].id;
+  delayed = 2;
+  assert.equal((await select()).ok, true);
+  assert.equal(activeTabId, tabs[1].id);
+  assert.deepEqual(steps, ["activate", "workspace.open", "activate"]);
+  assert.match(await handlers.diagnostics(), /live tab=match/);
+
+  // An unchanged live tab must not count as success or trigger repeated writes.
+  steps.length = 0;
+  activeTabId = tabs[0].id;
+  delayed = Infinity;
+  assert.equal((await select()).ok, false);
+  assert.deepEqual(steps, ["activate"]);
+});

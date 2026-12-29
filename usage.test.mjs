@@ -3,6 +3,159 @@ import assert from "node:assert/strict";
 import { sharedUsage, usageTracker } from "./usage.mjs";
 import { todayReader } from "./overview.mjs";
 
+test("Orca 原生统计按会话关联累计，今日直接计入外部用量，跨日不重复计算", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { orcaUsageReader } = await import("./usage.mjs");
+  const dir = mkdtempSync(tmpdir() + "/rail-native-");
+  t.after(() => rmSync(dir, { recursive: true }));
+  const db = dir + "/orca.db", store = new DatabaseSync(db);
+  store.exec(`CREATE TABLE agent_session_records(session_id,record_json);
+    CREATE TABLE agent_session_past_conversations(session_id,provider,native_id);
+    INSERT INTO agent_session_past_conversations VALUES ('a','muse','same'),('a','claude','same');`);
+  for (const [session, provider, handle] of [
+    ["a", "claude", { sessionId: "same" }], ["b", "opencode", { nativeId: "same" }],
+    ["c", "opencode2", { nativeId: "second" }],
+  ]) store.prepare("INSERT INTO agent_session_records VALUES (?,?)").run(session, JSON.stringify({
+    provider, location: { workspaceId: "w", executionHostId: "local" }, providerHandleChain: [{ handle }],
+  }));
+  store.close();
+  const read = orcaUsageReader(dir, db);
+  const now = new Date(2026, 2, 15, 23, 59).getTime(), day = "2026-03-15";
+  const write = (name, sessions, dailyAggregates, enabled = true) =>
+    writeFileSync(dir + "/orca-" + name + "-usage.json", JSON.stringify({
+      scanState: { enabled }, sessions, dailyAggregates,
+    }));
+  assert.equal((await read(now)).missing, 0);
+  write("claude", [{ sessionId: "same", model: "A", totalInputTokens: 10, totalOutputTokens: 5,
+    totalCacheReadTokens: 20, totalCacheWriteTokens: 4, totalCacheWrite1hTokens: 3 }],
+    [{ day, model: "A", inputTokens: 1, outputTokens: 2, cacheReadTokens: 3, cacheWriteTokens: 4, cacheWrite1hTokens: 3 }]);
+  write("muse", [{ sessionId: "same", primaryModel: "M", totalTokens: 21 }],
+    [{ day, model: "M", totalTokens: 20 }, { day: "2026-03-16", model: "M", totalTokens: 3 }]);
+  write("opencode", [{ sessionId: "same", totalTokens: 30 }, { sessionId: "second", totalTokens: 40 },
+    { sessionId: "external", totalTokens: 999 }], [{ day, model: "O", totalTokens: 999 }]);
+  write("codex", [], [{ day, totalTokens: 9999 }]);
+  const load = async () => {
+    const sample = await read(now);
+    return { ...sample, rows: [...sample.rows, { provider: "DSH", thread: "dsh:same",
+      session: "a", workspace: "w", tokens: 10, today: 5 }] };
+  };
+  const tracker = usageTracker(load);
+  await tracker.refresh();
+  const w = { key: "w", items: ["a", "b", "c"].map(sessionId => ({ sessionId })) };
+  const p = { items: [w] };
+  assert.equal(tracker.apply([p]), "");
+  assert.deepEqual(w.items.map(chat => chat.tokens), [70, 30, 40]);
+  assert.equal(p.tokens, 140);
+  const today = await todayReader(load)(now);
+  assert.equal(today.today, 1034);
+  assert.equal(today.speed, 0);
+  assert.equal(today.missing, 0);
+  assert.equal(today.parts.find(p => p.model === "A").tokens, 10);
+  const tomorrow = now + 60000;
+  assert.equal((await todayReader(() => read(tomorrow))(tomorrow)).today, 3);
+  write("muse", [], [{ day, totalTokens: 8888 }], false);
+  write("opencode", [{ sessionId: "same", totalTokens: -1 }], []);
+  const partial = await read(now);
+  assert.deepEqual(partial.incomplete, ["OpenCode"]);
+  assert.deepEqual(partial.rows.map(r => r.tokens), [39]);
+  write("opencode", [{ sessionId: "same", totalTokens: 42 }], []);
+  assert.equal((await read(now)).rows.find(r => r.session === "b").tokens, 42);
+});
+
+test("跨工具切换保留 Codex 子线程和 DSH 历史用量，切回后不重复计入", async t => {
+  const { DatabaseSync } = await import("node:sqlite");
+  const { mkdtempSync, mkdirSync, rmSync, writeFileSync } = await import("node:fs");
+  const { tmpdir } = await import("node:os");
+  const { zstdCompressSync } = await import("node:zlib");
+  const { readUsage, readDshLinks } = await import("./usage.mjs");
+  const { dshReader } = await import("./dsh.mjs");
+  const dir = mkdtempSync(tmpdir() + "/rail-switch-");
+  const db = dir + "/orca.db", codex = dir + "/codex.db", orch = dir + "/orch.db";
+  const store = new DatabaseSync(db);
+  t.after(() => {
+    store.close();
+    rmSync(dir, { recursive: true });
+  });
+  const now = new Date(2026, 2, 15, 12).getTime();
+  const start = now / 1000 - 120;
+  const threads = new DatabaseSync(codex);
+  threads.exec(`CREATE TABLE threads(id,tokens_used,agent_nickname,created_at,rollout_path,updated_at,model);
+    CREATE TABLE thread_spawn_edges(parent_thread_id,child_thread_id,status);
+    INSERT INTO threads VALUES ('a',100,NULL,${start},NULL,${start},'gpt'),
+      ('child',20,'Atlas',${start},NULL,${start},'gpt'), ('b',30,NULL,${start},NULL,${start},'gpt'),
+      ('remote',999,NULL,${start},NULL,${start},'gpt');
+    INSERT INTO thread_spawn_edges VALUES ('a','child','closed');`);
+  threads.close();
+  store.exec(`CREATE TABLE agent_session_records(session_id TEXT PRIMARY KEY,record_json);
+    CREATE TABLE agent_session_past_conversations(session_id,provider,native_id);
+    INSERT INTO agent_session_past_conversations VALUES ('s','claude','remote'), ('other','codex','remote'),
+      ('deleted','codex','remote'), ('s','dsh','');
+    INSERT INTO agent_session_records VALUES ('other','{"location":{"executionHostId":"remote","workspaceId":"w"}}');`);
+  const save = (provider, handle) => store.prepare("INSERT OR REPLACE INTO agent_session_records VALUES (?,?)")
+    .run("s", JSON.stringify({
+      provider, location: { workspaceId: "w", executionHostId: "local" },
+      providerHandleChain: [{ handle }, { handle }], options: { model: "current" },
+    }));
+  save("codex", { threadId: "a" });
+  const codexRows = () => readUsage(db, codex);
+  assert.equal((await codexRows()).reduce((n, row) => n + row.tokens, 0), 120);
+  store.exec("INSERT INTO agent_session_past_conversations VALUES ('s','codex','a')");
+  save("dsh", { nativeId: "session-x" });
+  assert.deepEqual((await codexRows()).map(row => row.thread), ["a", "child"]);
+
+  const root = dir + "/logs";
+  mkdirSync(root + "/project/x", { recursive: true });
+  const frame = e => zstdCompressSync(Buffer.from(JSON.stringify(e) + "\n"));
+  writeFileSync(root + "/project/x/session.v4.jsonl.zstd", Buffer.concat([
+    frame({ type: "session", id: "session-x" }),
+    frame({ type: "assistant/message", time: now, data: { usage: { totalTokens: 50 } } }),
+  ]));
+  const links = () => readDshLinks(db, orch);
+  const dsh = dshReader(links, root);
+  let time = now;
+  const sample = async () => {
+    const result = await dsh(time);
+    assert.equal(result.missing, 0);
+    return { rows: [...await codexRows(), ...result.rows] };
+  };
+  const tracker = usageTracker(sample), today = todayReader(sample);
+  async function totals(expected) {
+    await tracker.refresh();
+    const chat = { sessionId: "s" }, w = { key: "w", items: [chat] }, p = { items: [w] };
+    assert.equal(tracker.apply([p]), "");
+    assert.deepEqual([chat.tokens, w.tokens, p.tokens, (await today(time)).today], Array(4).fill(expected));
+    assert.equal(chat.agents.length, 1);
+    time += 31000; // Force a fresh DSH lookup after each switch.
+  }
+  await totals(170);
+  const dispatches = new DatabaseSync(orch);
+  dispatches.exec(`CREATE TABLE dispatch_contexts(creator_orca_session_id,assignee_orca_session_id,dispatched_at);
+    INSERT INTO dispatch_contexts VALUES ('parent','s',1);`);
+  dispatches.close();
+  store.exec("INSERT INTO agent_session_past_conversations VALUES ('s','dsh','session-x')");
+  save("codex", { threadId: "b" });
+  await totals(200);
+  const [historical] = await links();
+  assert.equal(historical.model, null);
+  assert.equal(historical.coordinator, "parent");
+  store.exec("INSERT INTO agent_session_past_conversations VALUES ('s','codex','b')");
+  save("codex", { threadId: "a" });
+  await totals(200);
+  save("dsh", { nativeId: "x" });
+  assert.equal((await links()).length, 1);
+  await totals(200);
+  save("claude", { sessionId: "other" });
+  await totals(200);
+  store.exec("DROP TABLE agent_session_past_conversations");
+  save("dsh", { nativeId: "session-x" });
+  assert.deepEqual((await links()).map(row => row.id), ["x"]);
+  assert.deepEqual(await codexRows(), []);
+  store.exec("CREATE TABLE agent_session_past_conversations(session_id,provider)");
+  await assert.rejects(codexRows(), /no such column/i);
+});
+
 test("慢查询跨过 5 秒仍共享，过期后只刷新一次", async () => {
   let time = 0, calls = 0;
   const gate = Promise.withResolvers();
@@ -51,7 +204,8 @@ test("首次读取失败即提示，共享样本保持相同结果，成功后�
     if (++calls <= 2) throw Error("offline");
     return { rows: [{ ...row, tokens: 15 }], missing: 0 };
   }, () => time);
-  const tracker = usageTracker(load);
+  const states = [];
+  const tracker = usageTracker(load, (key, state) => states.push([key, state]));
   const display = async () => {
     await tracker.refresh();
     const chat = { sessionId: "s" };
@@ -65,6 +219,7 @@ test("首次读取失败即提示，共享样本保持相同结果，成功后�
   assert.deepEqual(await display(), [null, true]);
   time += 5000;
   assert.deepEqual(await display(), [15, false]);
+  assert.deepEqual(states, [["usage", "failed"], ["usage", "failed"], ["usage", "ok"]]);
 });
 
 test("概览每 15 秒采集系统指标，期间今日用量随每轮刷新", async t => {

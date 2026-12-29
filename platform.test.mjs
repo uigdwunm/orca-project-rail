@@ -1,12 +1,46 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import fs from "node:fs";
 import { win32, join } from "node:path";
 import { tmpdir } from "node:os";
-import { mkdtemp, rm, access } from "node:fs/promises";
+import { mkdtemp, rm, access, writeFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { DatabaseSync } from "node:sqlite";
 import { isSessionLog, orcaPaths } from "./platform.mjs";
 import { nativeSql } from "./usage.mjs";
+
+test("优先使用宿主提供的 CLI 绝对路径，其他资源仍按应用和配置目录定位", t => {
+  const file = fs.statSync(process.execPath);
+  t.mock.method(fs, "statSync", () => file);
+  t.mock.method(fs, "accessSync", () => {});
+  for (const [os, exe, command] of [
+    ["darwin", "/Applications/Orca.app/Contents/MacOS/Orca", "/Volumes/外置 Disk/bin/orca"],
+    ["linux", "/opt/Orca/orca", "/custom/bin/orca-ide"],
+    ["win32", "C:\\Orca\\Orca.exe", "D:\\Program Files\\新版本\\orca.exe"],
+  ]) {
+    const original = orcaPaths(os, exe, {}, "/home/test");
+    const actual = orcaPaths(os, exe, { ORCA_CLI_COMMAND: command }, "/home/test");
+    assert.deepEqual(actual, { ...original, cli: command });
+    if (os === "win32") assert.deepEqual(orcaPaths(os, exe, { ORCA_CLI_COMMAND: "\\bin\\orca.exe" }, "/home/test"), original);
+    for (const value of ["", "orca", "./orca", command + "\0bad", undefined])
+      assert.deepEqual(orcaPaths(os, exe, { ORCA_CLI_COMMAND: value }, "/home/test"), original);
+  }
+});
+
+test("宿主 CLI 缺失、指向目录或不可执行时沿用原定位", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "rail-cli-"));
+  t.after(() => rm(dir, { recursive: true }));
+  const resolve = command => orcaPaths(process.platform, process.execPath, { ORCA_CLI_COMMAND: command }, dir).cli;
+  const fallback = resolve(undefined);
+  assert.equal(resolve(process.execPath), process.execPath);
+  assert.equal(resolve(join(dir, "missing")), fallback);
+  assert.equal(resolve(dir), fallback);
+  if (process.platform !== "win32") {
+    const file = join(dir, "orca");
+    await writeFile(file, "", { mode: 0o600 });
+    assert.equal(resolve(file), fallback);
+  }
+});
 
 test("Windows 自定义安装目录下的 Electron 和 Bun Worker 找到同一套 Orca 文件", () => {
   const base = "D:\\Program Files\\Orca";

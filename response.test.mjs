@@ -216,7 +216,9 @@ test("状态连发即时更新，采样间隔内不重复读，不沿用上轮�
   );
   const t = { session: "a", state: "run", started: now - 60000, row: { active: true } };
   assert.equal((await monitor([t], now)).probeSince, now - 40000);
-  for (const [state, label] of [["wait", "confirm"], ["monitoring", "background"], ["fail", "unfinished"]]) {
+  for (const [state, label] of [["wait", "confirm"], ["monitoring", "background"], ["fail", "failed"],
+    ["interrupted", "interrupted"], ["cancelled", "cancelled"], ["superseded", "superseded"],
+    ["unknownResult", "unknownResult"]]) {
     t.state = state;
     const r = await monitor([t], now + 100);
     assert.equal(r.status, label);

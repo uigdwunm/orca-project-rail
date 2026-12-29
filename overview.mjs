@@ -88,13 +88,14 @@ async function sampleThread(path, previous, day, now, speedOnly) {
 export function tokenMeter(root = homedir() + "/.codex") {
   let day;
   const cache = new Map();
-  return async (rows, now = Date.now(), onError) => {
+  return async (rows, now = Date.now(), onError, daily = []) => {
     const midnight = new Date(now).setHours(0, 0, 0, 0);
     if (day !== midnight) {
       day = midnight;
       cache.clear();
     }
     const total = { tokens: 0, parts: [] };
+    for (const part of daily) addUsage(total, part, part.tokens);
     let missing = 0,
       output = 0;
     const seen = new Set();
@@ -102,7 +103,7 @@ export function tokenMeter(root = homedir() + "/.codex") {
       const { thread, path, updated } = row;
       if (seen.has(thread) || updated * 1000 < day - 30000) continue;
       seen.add(thread);
-      if (row.provider === "DSH") {
+      if (row.provider && row.provider !== "Codex") {
         if (row.today) addUsage(total, row, row.today);
         continue;
       }
@@ -182,7 +183,7 @@ export function todayReader(load) {
       let totalsComplete = !data.missing;
       const usage = await meter(data.rows, now, speedOnly => {
         if (!speedOnly) totalsComplete = false;
-      });
+      }, data.daily);
       const missing = usage.missing + (data.missing ?? 0);
       if (totalsComplete) previous = usage;
       if (!missing) return usage;

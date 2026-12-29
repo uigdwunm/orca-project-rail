@@ -201,11 +201,11 @@
     background: #989da6;
   }
   .task [data-state="run"] .dot, .task [data-state="monitoring"] .dot { background: var(--blue); }
-  .task [data-state="wait"] .dot { background: #e39822; }
-  .task [data-state="fail"] .dot { background: #dd5353; }
+  .task :is([data-state="wait"], [data-state="unknownResult"]) .dot { background: #e39822; }
+  .task :is([data-state="fail"], [data-state="interrupted"]) .dot { background: #dd5353; }
   .task [data-state="read"] .cut { opacity: .78; }
   .task .entry:is(.active, :hover) .chat,
-  .task .entry .chat:is([data-state="wait"], [data-state="fail"]) { color: inherit; }
+  .task .entry .chat:is([data-state="wait"], [data-state="fail"], [data-state="interrupted"], [data-state="unknownResult"]) { color: inherit; }
   .chat-slot.tracked {
     height: 52px;
   }
@@ -273,6 +273,11 @@
     transform: rotate(90deg);
   }
   .entry[inert] { opacity: .5; }
+  .unavailable-chat {
+    color: var(--ink);
+    padding: 8px 10px;
+    cursor: help;
+  }
   .entry {
     width: 100%;
     border-radius: 7px;
@@ -302,6 +307,9 @@
     color: var(--ink);
     font-size: 11px;
   }
+  .agent-row small[data-state="working"] { color: var(--blue); }
+  .agent-row small:is([data-state="waiting"], [data-state="blocked"]) { color: light-dark(#a35900, #ffbe68); }
+  .agent-row small[data-state="failed"] { color: var(--orca-destructive, #df4848); }
   .entry .chat {
     display: grid;
     grid-template-columns: 15px minmax(0, 1fr) auto;
@@ -495,7 +503,7 @@
   .sig[data-state="read"] {
     width: 15px;
   }
-  .wait {
+  .wait, .unknownResult {
     color: #db942d;
   }
   .new {
@@ -744,11 +752,11 @@
     background: color-mix(in srgb, var(--rail-bg) 97%, currentColor);
     box-shadow: 0 1px 0 var(--line);
   }
-  .fail,
+  .fail, .interrupted,
   #error {
     color: var(--orca-destructive, #df4848);
   }
-  .idle {
+  .idle, .cancelled, .superseded {
     color: var(--ink);
   }
   #diagnostic,
@@ -948,6 +956,10 @@
     tree = $("#tree");
   const paths = {
     fail: "M5 5l14 14M19 5 5 19",
+    interrupted: "M12 3 2 21h20ZM12 9v5m0 3v.2",
+    unknownResult: "M12 2 22 12 12 22 2 12ZM10 9a2.3 2.3 0 1 1 3.2 2.2q-1.2.6-1.2 2M12 16h.1",
+    cancelled: "M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M5 5l14 14",
+    superseded: "M3 6h10l-3-3m3 3-3 3M3 6v8q0 3 3 3h15m-5-5 5 5-5 5",
     idle: "M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0",
     close: "M6 6l12 12M6 18 18 6",
     recent: "M3 11a9 9 0 1 1 2 7M3 4v7h7M12 7v5l3 2",
@@ -971,14 +983,20 @@
   const label = {
     idle: "idle",
     fail: "failed",
+    interrupted: "interrupted",
+    unknownResult: "unknownResult",
+    cancelled: "cancelled",
+    superseded: "superseded",
     run: "working",
     monitoring: "monitoring",
     wait: "needsInput",
     new: "doneUnread",
     read: "doneRead",
   };
+  const attentionStates = ["wait", "fail", "interrupted", "unknownResult"];
+  const groupStates = [...attentionStates, "run", "new", "monitoring"];
   function rowStates(t) {
-    if (t.taskParent && !["wait", "fail"].includes(t.state)) return [];
+    if (t.taskParent && !attentionStates.includes(t.state)) return [];
     return t.state === "monitoring" && t.unread ? ["new", "monitoring"] : [t.state];
   }
   function status(state) {
@@ -992,7 +1010,7 @@
   }
 
   let projects = [],
-    bots,
+    unassigned, bots,
     active,
     drag,
     layoutComplete = false,
@@ -1003,10 +1021,11 @@
     busy = false,
     reading = false;
   const ids = new Map();
-  function alertUser(msg) {
+  function alertUser(msg, detail) {
     if (msg instanceof Error) msg = msg.message;
     const error = $("#error");
     if (error.textContent !== msg) error.textContent = msg;
+    error.title = msg ? detail || msg + "\n" + tr("checkLogs") : "";
   }
   const request = (name, input = {}) => orca.plugin.request(name, input);
   const logs = $("#logs"), logText = $("#logs-text"), logStatus = $("#logs-status");
@@ -1016,8 +1035,8 @@
     $("#logs-copy").disabled = true;
     logs.showModal();
     try {
-      logText.value = await request("diagnostics");
-      logText.scrollTop = logText.scrollHeight;
+      logText.value = await request("diagnostics", { zh });
+      logText.scrollTop = 0;
       logStatus.textContent = "";
       $("#logs-copy").disabled = false;
     } catch {
@@ -1036,9 +1055,15 @@
     }
   };
   const temporarilyOpen = new Set();
+  function projectGroups() {
+    return unassigned ? [unassigned, ...projects] : projects;
+  }
+  function sections() {
+    return [unassigned, bots, ...projects].filter(Boolean);
+  }
   function attach(list, parent, missing) {
     for (const x of list) {
-      x.token = JSON.stringify([parent, x.key]);
+      x.token = JSON.stringify([parent, x.tabError ? [x.workspace, x.sessionId] : x.key]);
       if (!ids.has(x.token)) ids.set(x.token, ++serial);
       x.id = ids.get(x.token);
       missing?.delete(x.token);
@@ -1065,7 +1090,7 @@
       pending = true;
       return;
     }
-    syncLayout.apply(projects, bots);
+    syncLayout.apply(projects, bots, undefined, unassigned);
     render();
   }
   async function submitLayout(operation) {
@@ -1083,6 +1108,7 @@
   }
   function submitFold(p, w) {
     if (w) submitLayout({ type: "setWorkspaceFold", projectId: p.key, workspaceId: w.key, folded: w.fold });
+    else if (p === unassigned) submitLayout({ type: "setUnassignedFold", folded: p.fold });
     else if (p === bots) submitLayout({ type: "setBotsFold", folded: p.fold });
     else submitLayout({ type: "setProjectFold", projectId: p.key, folded: p.fold });
   }
@@ -1109,6 +1135,7 @@
         event.activity?.unread,
         event.mainAgent?.stateStartedAt,
         event.mainAgent?.outcome,
+        event.interrupted,
         event.sessionId,
       ]);
       if (recentStates.get(event.paneKey) === signature) return;
@@ -1119,7 +1146,10 @@
         if (event.receivedAt < botEvents.get(id)?.receivedAt) return;
         botEvents.set(id, {
           id, workspace: event.workspaceId,
-          state: ["failure", "failed"].includes(event.mainAgent?.outcome) ? "failed" : event.state,
+          state: event.state,
+          ...(event.workingMode === "monitoring" && { workingMode: "monitoring" }),
+          ...(typeof event.mainAgent?.outcome === "string" && { outcome: event.mainAgent.outcome }),
+          ...(event.interrupted === true && { interrupted: true }),
           ...(Number.isFinite(event.receivedAt) && { receivedAt: event.receivedAt }),
           ...(Number.isFinite(event.mainAgent?.stateStartedAt) &&
             { stateStartedAt: event.mainAgent.stateStartedAt }),
@@ -1150,9 +1180,7 @@
         closing.push(item);
         continue;
       }
-      const group = data.bots?.key === project.key
-        ? data.bots
-        : data.projects.find(p => p.key === project.key);
+      const group = [data.unassigned, data.bots, ...data.projects].find(p => p?.key === project.key);
       if (!group?.recent?.some(r => r.session === session)) continue;
       const button = tree.querySelector(`.recent-button[data-id="${project.id}"]`);
       if (!button) continue;
@@ -1198,7 +1226,7 @@
   function revealChat() {
     if (!pendingReveal || document.hidden || busy || drag) return;
     const { project, workspace, tab } = pendingReveal;
-    const p = project === bots?.key ? bots : projects.find((x) => x.key === project);
+    const p = sections().find(x => x.key === project);
     if (!p) return;
     const w = p === bots ? null : p.items.find((x) => x.key === workspace);
     const row = (p === bots ? p.items : w?.items)?.find(
@@ -1243,7 +1271,7 @@
       resumeBots = pollBots = false;
       const changed = workspaceChanged;
       workspaceChanged = false;
-      const data = await request("snapshot", { structure, events, resume, poll, workspaceChanged: changed });
+      const data = await request("snapshot", { zh, structure, events, resume, poll, workspaceChanged: changed });
       if (document.hidden) return;
       if (busy || drag || closing.length !== closeCount || beforeNavigation !== navigationVersion) {
         pending = true;
@@ -1263,16 +1291,18 @@
       if (beforeNavigation !== navigationVersion) return;
       layoutComplete = data.layoutComplete === true;
       syncLayout.accept(data.layout, true);
-      syncLayout.apply(data.projects, data.bots, data.layout);
+      syncLayout.apply(data.projects, data.bots, data.layout, data.unassigned);
       projects = data.projects;
+      unassigned = data.unassigned;
+      if (unassigned) unassigned.name = tr("unassigned");
       active = null;
       bots = data.bots;
       const missing = layoutComplete ? new Set(ids.keys()) : null;
       if (bots) attach([bots], "sections", missing);
-      attach(projects, "root", missing);
+      attach(projectGroups(), "root", missing);
       if (missing?.size) {
         const protectedGroups = new Set((data.hiddenProjectIds ?? []).map(id => JSON.stringify(["root", id])));
-        for (const p of projects)
+        for (const p of projectGroups())
           for (const w of p.items)
             if (w.tabsMissing) protectedGroups.add(w.token);
         for (const token of missing) {
@@ -1291,7 +1321,7 @@
         const retained = new Set(data.hiddenProjectIds);
         for (const id of nextChats.keys()) if (!retained.has(id)) nextChats.delete(id);
       }
-      for (const p of projects) {
+      for (const p of projectGroups()) {
         const previousChats = knownChats.get(p.key);
         const chats = layoutComplete ? new Map() : new Map(previousChats);
         nextChats.set(p.key, chats);
@@ -1313,7 +1343,7 @@
       knownChats = nextChats;
       hasCompleteLayout ||= layoutComplete;
       previous = version;
-      alertUser(message(data.warning));
+      alertUser(message(data.warning), data.warningDetails);
       render();
       revealChat();
       pendingReveal = undefined;
@@ -1334,7 +1364,7 @@
       const row = bots.items.find((t) => t.id === id);
       if (row) return [bots, { key: row.workspace, name: row.bot }, row];
     }
-    for (const p of projects) {
+    for (const p of projectGroups()) {
       if (p.id === id) return [p];
       for (const w of p.items) {
         if (w.id === id) return [p, w];
@@ -1450,7 +1480,7 @@
     if (r.waiting) usageTip.append(tr("delayNote"));
   }
   function showUsage(el) {
-    const { tokens, parts = [], today, warning } = hints.get(el);
+    const { tokens, parts = [], today, warning, nativeUsage } = hints.get(el);
     usageTip.replaceChildren();
     function line(label, value, model = false) {
       const row = document.createElement("div");
@@ -1465,7 +1495,7 @@
     if (hints.get(el).response) {
       responseDetails(hints.get(el).response, line);
     } else if (tokens == null) {
-      usageTip.textContent = today ? tr("noToday") : tr("noUsage");
+      usageTip.textContent = tr(today ? "noToday" : nativeUsage ? "noNativeUsage" : "noUsage");
     } else {
       line(today ? tr("today") : tr("total"), compact.format(tokens));
       const groups = new Map();
@@ -1512,12 +1542,12 @@
   window.addEventListener("scroll", hideUsage, true);
   window.addEventListener("resize", hideUsage);
   document.addEventListener("pointerdown", hideUsage);
-  function updateTokens(parent, { tokens, parts, model }) {
+  function updateTokens(parent, { tokens, parts, model, nativeUsage }) {
     const el = parent.querySelector(".tokens");
     const text = tokens == null ? "—" : compact.format(tokens);
     if (el.textContent !== text) el.textContent = text;
     bindUsage(el, {
-      tokens,
+      tokens, nativeUsage,
       parts: parts ?? [{ provider: "Codex", model: model || tr("unknownModel"), tokens }],
     });
   }
@@ -1529,6 +1559,12 @@
   }
   function createRow(t) {
     const wrapper = document.createElement("div");
+    if (t.tabError) {
+      wrapper.className = "unavailable-chat cut";
+      wrapper.setAttribute("role", "button");
+      wrapper.setAttribute("aria-disabled", "true");
+      return wrapper;
+    }
     const el = document.createElement("div");
     el.className = "entry";
     if (t.taskParent) {
@@ -1563,7 +1599,37 @@
     wrapper.append(slot, document.createElement("div"));
     return wrapper;
   }
+  const agentLabels = new Map(Object.entries({
+    open: "open", closed: "closed", working: "working", monitoring: "background",
+    waiting: "needsInput", blocked: "childBlocked", idle: "idle", done: "finished",
+      failed: "failed", cancelled: "cancelled", unverifiable: "childUnverified",
+  }));
+  function updateAgent(row, agent, index) {
+    const name = agent.name || tr("subagent") + (index + 1);
+    const label = tr(agentLabels.get(agent.state) ?? "unknown");
+    const details = [name, label];
+    if (agent.type) details.push(agent.type);
+    if (agent.model) details.push(agent.model);
+    if (agent.startedAt) details.push(tr("childStarted") + new Date(agent.startedAt).toLocaleString(locale));
+    const description = details.join(" · ");
+    attribute(row, "title", description);
+    attribute(row, "aria-label", description);
+    const cut = row.querySelector(".cut"), status = row.querySelector("small");
+    if (cut.textContent !== name) cut.textContent = name;
+    if (status.textContent !== label) status.textContent = label;
+    attribute(status, "data-state", agent.state);
+    updateTokens(row, agent);
+  }
   function updateRow(wrapper, t, project, workspace) {
+    if (t.tabError) {
+      const name = (t.bot ? t.bot + " · " : "") + (t.name || tr("newChat"));
+      const text = "⚠ " + name;
+      if (wrapper.textContent !== text) wrapper.textContent = text;
+      const detail = [name, tr(t.tabError), tr("tabRetry")].join("\n");
+      attribute(wrapper, "title", detail);
+      attribute(wrapper, "aria-label", detail);
+      return;
+    }
     const slotNode = t.taskParent ? wrapper : wrapper.firstElementChild;
     slotNode.entry.inert = closing.some(item => item.session === t.sessionId);
     const name = t.name || tr("newChat");
@@ -1585,7 +1651,7 @@
     }
     const slot = wrapper.firstElementChild;
     const el = slot.entry;
-    slot.classList.toggle("tracked", t.state !== "read");
+    slot.classList.toggle("tracked", groupStates.includes(t.state));
     slot.classList.toggle("selected", active === t);
     const toggle = el.querySelector(".agents-toggle");
     const count = t.agents?.length ?? 0;
@@ -1605,17 +1671,7 @@
         row.innerHTML = caption + '<small></small><span class="tokens"></span>';
         return row;
       },
-      (row, i) => {
-        const a = t.agents[i];
-        title(row, a.name || tr("subagent") + (i + 1));
-        row.querySelector("small").textContent =
-          a.state === "closed"
-            ? tr("closed")
-            : a.state === "open"
-              ? tr("open")
-              : tr("unknown");
-        updateTokens(row, a);
-      },
+      (row, i) => updateAgent(row, t.agents[i], i),
     );
     const chat = el.firstElementChild;
     reconcile(chat.firstElementChild, rowStates(t), (s) => s, status);
@@ -1626,9 +1682,10 @@
       if (label.textContent !== t.bot) label.textContent = t.bot;
     }
     const origin = chat.querySelector(".origin");
-    const source = t.bot || projectLabel(project);
+    const source = t.bot || (project.unassigned && workspace.host
+      ? project.name + " · " + workspace.host : projectLabel(project));
     if (origin.textContent !== source) origin.textContent = source;
-    const location = projectLabel(project) + " / " + (t.bot || workspace.name);
+    const location = project.unassigned ? source : projectLabel(project) + " / " + (t.bot || workspace.name);
     const description = [name, ...rowStates(t).map(s => tr(label[s])), location].join(" · ");
     attribute(chat, "title", description);
     attribute(chat, "aria-label", description);
@@ -1669,7 +1726,7 @@
       signals,
       Object.assign(document.createElement("span"), { className: "tokens" }),
     );
-    if (n !== bots)
+    if (n !== bots && !n.unassigned)
       head.append(
         button(
           "grip",
@@ -1689,7 +1746,7 @@
     if (items.length <= visibleLimit) return items;
     const keep = new Set(items.filter((item) =>
       (item.items && item.active) || (item.items || [item]).some((t) =>
-        t === active || t.unread || ["run", "wait", "fail", "new", "monitoring"].includes(t.state),
+        t === active || t.tabError || t.unread || groupStates.includes(t.state),
       ),
     ));
     for (const item of items) {
@@ -1732,11 +1789,16 @@
     if (n.fold) {
       const rows = flat ? n.items : n.items.flatMap((w) => w.items);
       const visible = new Set(rows.flatMap(rowStates));
-      states = ["wait", "fail", "run", "new", "monitoring"].filter((s) =>
-        visible.has(s),
-      );
+      states = groupStates.filter((s) => visible.has(s));
     }
     reconcile(head.querySelector(".signals"), states, (s) => s, status);
+    if (n.unassigned) {
+      const rows = n.fold ? [] : n.items.flatMap(w => w.items.map(chat => ({ w, chat })));
+      rows.sort((a, b) => b.chat.time - a.chat.time);
+      reconcile(el, rows, r => keyOf(r.chat), r => createRow(r.chat),
+        (row, r) => updateRow(row, r.chat, n, r.w), head);
+      return;
+    }
     const compact = n.fold || n === bots ? n.items : compactItems(n.items);
     const hidden = n.items.length - compact.length;
     const open = showAll.has(n.id);
@@ -1812,10 +1874,7 @@
   function render() {
     liveStats.clear();
     if (tree.firstChild?.nodeType === Node.TEXT_NODE) tree.firstChild.remove();
-    const sections = bots?.items.length || bots?.recent?.length
-      ? [bots, ...projects]
-      : projects;
-    reconcile(tree, sections, keyOf, (p) => createGroup(p, false), updateGroup);
+    reconcile(tree, sections(), keyOf, (p) => createGroup(p, false), updateGroup);
     // Selection also pins compact rows without changing their in-list height.
     const candidates = tree.querySelectorAll(".chat-slot.tracked, .chat-slot.selected");
     const next = new Set(candidates);
@@ -1831,7 +1890,7 @@
   const recentBox = $("#recent"), recentList = $("#recent-list");
   function renderRecent() {
     const key = recentBox.dataset.project;
-    const p = key === bots?.key ? bots : projects.find(x => x.key === key);
+    const p = sections().find(x => x.key === key);
     if (!p) return recentBox.close();
     $("#recent-project").textContent = projectLabel(p);
     const rows = p.recent ?? [];
@@ -1845,7 +1904,7 @@
         ? { key: r.workspace, name: r.bot }
         : p.items.find(w => w.key === r.workspace);
       item.querySelector("b").textContent = r.unnamed ? tr("newChat") : r.name;
-      item.querySelector("small").textContent = workspace.name;
+      item.querySelector("small").textContent = p.unassigned ? workspace.host || p.name : workspace.name;
       item.title = tr("restore");
       const date = new Date(r.closedAt), time = item.querySelector("time");
       time.dateTime = date.toISOString();
@@ -1865,23 +1924,24 @@
   };
   async function action(op, p, w, t, fromEdge = false) {
     if (busy) return;
-    busy = true;
+    // Only navigation can defer another click. Never replay a close or restore.
+    busy = op === "select" || op === "open" ? { target: t } : true;
     const restoring = op === "restore";
-    let reveal, pendingClose;
+    let reveal, pendingClose, next;
     if (op === "close") requestedClose = t.sessionId;
     const beforeNavigation = navigationVersion;
     const previousActive = active;
-    if (op === "select") {
-      active = t;
-      render();
-    }
-    if (restoring) {
-      $("#recent-message").textContent = tr("restoring");
-      for (const item of recentList.children) item.disabled = true;
-    }
-    $("#diagnostic").textContent = "";
-    alertUser("");
     try {
+      if (op === "select") {
+        active = t;
+        render();
+      }
+      if (restoring) {
+        $("#recent-message").textContent = tr("restoring");
+        for (const item of recentList.children) item.disabled = true;
+      }
+      $("#diagnostic").textContent = "";
+      alertUser("");
       const r = await request("action", {
         op,
         project: p?.key ?? null,
@@ -1911,12 +1971,18 @@
     } finally {
       if (op === "close") requestedClose = undefined;
       if (restoring) for (const item of recentList.children) item.disabled = false;
+      next = busy.next;
       busy = false;
-      if (reveal) requestReveal(reveal);
-      // Background verification posts hostsChanged when the snapshot is ready.
-      if (pendingClose) flushPending();
-      else void refresh();
     }
+    if (next && beforeNavigation === navigationVersion && !document.hidden) {
+      const [project, workspace, row] = find(next.id);
+      if (row && row.sessionId === next.session && !row.tabError)
+        return action("select", project, workspace, row, next.edge);
+    }
+    if (reveal) requestReveal(reveal);
+    // Background verification posts hostsChanged when the snapshot is ready.
+    if (pendingClose) flushPending();
+    else void refresh();
   }
   const chatMenu = $("#chat-menu");
   document.addEventListener("pointerdown", (e) => {
@@ -1940,9 +2006,13 @@
   };
   document.addEventListener("click", (e) => {
     const b = e.target.closest("[data-act]");
-    if (!b || busy) return;
+    if (!b || busy === true || (busy && b.dataset.act !== "select")) return;
     const id = +b.dataset.id,
       [p, w, t] = find(id);
+    if (busy) {
+      if (t) busy.next = t === busy.target ? undefined : { id, session: t.sessionId, edge: !!b.closest(".edge") };
+      return;
+    }
     switch (b.dataset.act) {
       case "recent":
         recentBox.dataset.project = p.key;
@@ -2115,11 +2185,11 @@
   function rowSummary(t, now, sample, probeEnabled = true) {
     const r = t.response;
     const fallback = {
-      read: tr("read"), new: tr("newReply"), wait: tr("confirm"), fail: tr("unfinished"),
+      read: tr("read"), new: tr("newReply"), wait: tr("confirm"),
       monitoring: tr("background"), run: tr("working"), idle: tr("idle"),
     };
-    let state = fallback[t.state];
-    let tone = { new: "done", wait: "warn", fail: "critical",
+    let state = fallback[t.state] ?? tr(label[t.state]);
+    let tone = { new: "done", wait: "warn", fail: "critical", interrupted: "critical", unknownResult: "warn",
       monitoring: "done", run: "working" }[t.state] || "";
     let detail = "", level = "";
     if (t.activeTasks) {
